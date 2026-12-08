@@ -1,0 +1,43 @@
+{
+  "include": [
+    "python-server"
+  ],
+  "exclude": [
+    "**/node_modules",
+    "**/__pycache__",
+    "**/venv",
+    "**/.venv"
+  ],
+  "stubPath": "typings",
+  "extraPaths": [
+    "python-server"
+  ],
+  "pythonVersion": "3.14",
+  "pythonPlatform": "Darwin",
+  "venvPath": "python-server",
+  "venv": "venv",
+
+  "typeCheckingMode": "basic",
+
+  "reportMissingImports": "warning",
+  "reportUndefinedVariable": "error",
+
+  "reportOptionalMemberAccess": "none",
+  "reportOptionalCall": "none",
+  "reportOptionalSubscript": "none",
+  "reportOptionalIterable": "none",
+  "reportOptionalContextManager": "none",
+  "reportOptionalOperand": "none",
+
+  "reportGeneralTypeIssues": "error",
+  "reportArgumentType": "error",
+  "reportAttributeAccessIssue": "error",
+  "reportIndexIssue": "warning",
+  "reportCallIssue": "error",
+  "reportReturnType": "error",
+  "reportAssignmentType": "error",
+
+  "reportUnusedImport": "none",
+  "reportUnusedVariable": "none",
+  "reportDuplicateImport": "warning"
+}

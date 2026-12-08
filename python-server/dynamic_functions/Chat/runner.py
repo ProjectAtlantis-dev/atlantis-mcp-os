@@ -1,0 +1,986 @@
+"""Game flow orchestration — the @public join/create/resume entry points and
+their UI pickers. This layer sits above the game-record foundation (.game) and
+the camera/roster views, so it may import all of them without a cycle."""
+
+import atlantis
+import asyncio
+import html as html_lib
+import importlib
+import json
+import os
+import uuid
+from types import ModuleType
+from typing import Any, Dict, Optional
+from urllib.parse import urlencode
+
+from .bot import _joined_bot_sids, bot_image_data
+from dynamic_functions.Home.modal import (
+    MODAL_CONTROL_SIZE,
+    MODAL_CONTROL_WEIGHT,
+    MODAL_DESC_SIZE,
+    MODAL_LABEL_SIZE,
+    MODAL_LABEL_WEIGHT,
+    MODAL_TEXT_SIZE,
+    ModalGoBack,
+    _modal_panel_css,
+    modal_confirm,
+    modal_radio,
+    modal_string,
+)
+from .game import (
+    GAME_STATE_STOPPED,
+    _caller_is_member,
+    _game_read,
+    _game_update,
+    add_caller_membership,
+    game_require_current,
+    game_start,
+    require_membership,
+)
+from .camera import _load_cameras, camera_bind, camera_follow
+from .location import _leaf_location_keys, _location_pick_dialog, load_location
+from .roster import (
+    KEY_AVAILABLE,
+    STATE_AVAILABLE,
+    STATE_KEYS,
+    STATE_HUMAN,
+    STATE_KEY_BY_LABEL,
+    _roster_row_label,
+    _roster_row_state,
+)
+from .common import MISSING_IMAGE_URI, game_path, silent_command, silently
+
+
+async def _warn_unfilled_roster() -> None:
+    await modal_confirm(
+        "No roster slots are filled - every slot is still available",
+        title="Roster",
+        cancel_label="",
+    )
+
+
+async def _roster_edit_modal(game_name: str) -> Optional[Dict[str, str]]:
+
+    roster = await silent_command("@roster_list")
+    game_key = game_require_current(game_name)
+    joined_bot_sids = set(_joined_bot_sids(game_name, game_key))
+    heading = "Edit Roster"
+
+    uid = uuid.uuid4().hex[:8]
+    roster_modal_id = f"roster_edit:{uid}"
+    roster_modal_id_js = json.dumps(roster_modal_id)
+    heading_block = f"<h2>{html_lib.escape(heading)}</h2>" if heading else ""
+    rows_html = []
+    state_options = [("human", "Human"), ("ai", "AI"), (KEY_AVAILABLE, STATE_AVAILABLE)]
+
+    for row_index, row in enumerate(roster):
+        slot_key = str(row.get("key") or "").strip()
+        if not slot_key:
+            continue
+        state = _roster_row_state(row)
+        state_value = STATE_KEY_BY_LABEL[state]
+        bot_sid = str(row.get("bot_sid") or "").strip()
+        display_name = _roster_row_label(
+            row,
+            available_label=slot_key,
+        )
+        # Bots join lazily, on spawn; until then the Bot app is the only source of a portrait.
+        if bot_sid in joined_bot_sids:
+            bot_image = bot_image_data(game_name, game_key, bot_sid)
+        else:
+            bot = await atlantis.client_command("$Bot/bot_get", {"bot_sid": bot_sid})
+            bot_image = bot["image"] or MISSING_IMAGE_URI
+        bot_img_html = f'<img class="roster-bot-thumb" src="{html_lib.escape(bot_image, quote=True)}" alt="{html_lib.escape(bot_sid, quote=True)}">'
+        select_options = "".join(
+            f'<option value="{value}"{" selected" if label == state else ""}>{label}</option>'
+            for value, label in state_options
+        )
+        rows_html.append(f"""
+      <tr class="roster-row" data-row-index="{row_index}" data-slot-key="{html_lib.escape(slot_key, quote=True)}" data-bot-sid="{html_lib.escape(bot_sid, quote=True)}" data-state="{state_value}" data-name="{html_lib.escape(display_name, quote=True)}">
+        <td class="roster-bot-image">{bot_img_html}</td>
+        <td>{html_lib.escape(bot_sid)}</td>
+        <td class="roster-state">
+        <select aria-label="{html_lib.escape(slot_key, quote=True)} state">
+          {select_options}
+        </select>
+        </td>
+        <td class="roster-name"></td>
+      </tr>
+""")
+
+    if not rows_html:
+        raise RuntimeError("No roster slots found")
+
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    atlantis.session_shared.set(f"{roster_modal_id}:future", future)
+    html = f"""
+<style>
+{_modal_panel_css(
+    f"#roster-edit-panel-{uid}",
+    f"#rosteredit-{uid}",
+    ready_class="roster-edit-ready",
+)}
+  :where(#rosteredit-{uid}) {{
+    width: max-content;
+    max-width: 100%;
+    min-width: 0;
+    visibility: hidden;
+  }}
+  .jsPanel:has(#rosteredit-{uid}) {{
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: calc(100vw - 32px) !important;
+    left: 50% !important;
+    right: auto !important;
+    bottom: auto !important;
+    transform: translateX(-50%) !important;
+  }}
+  :where(#rosteredit-{uid} .roster-table) {{
+    border-collapse: separate;
+    border-spacing: 0 8px;
+    table-layout: auto;
+    width: auto;
+    max-width: 100%;
+  }}
+  :where(#rosteredit-{uid} th) {{
+    padding: 0 14px 2px;
+    color: var(--modal-muted);
+    font-size: {MODAL_LABEL_SIZE}px;
+    font-weight: {MODAL_LABEL_WEIGHT};
+    letter-spacing: 0;
+    text-align: left;
+    text-transform: uppercase;
+  }}
+  :where(#rosteredit-{uid} td) {{
+    box-sizing: border-box;
+    min-height: 42px;
+    padding: 0 14px;
+    color: var(--modal-heading);
+    background: var(--modal-surface);
+    font-size: {MODAL_TEXT_SIZE}px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: middle;
+  }}
+  :where(#rosteredit-{uid} td:first-child) {{
+    border: 1px solid var(--modal-control-border);
+    border-right: 0;
+    border-radius: var(--modal-control-radius) 0 0 var(--modal-control-radius);
+  }}
+  :where(#rosteredit-{uid} td:not(:first-child):not(:last-child)) {{
+    border-top: 1px solid var(--modal-control-border);
+    border-bottom: 1px solid var(--modal-control-border);
+  }}
+  :where(#rosteredit-{uid} td:last-child) {{
+    border: 1px solid var(--modal-control-border);
+    border-left: 0;
+    border-radius: 0 var(--modal-control-radius) var(--modal-control-radius) 0;
+  }}
+  :where(#rosteredit-{uid} .roster-row) {{
+    height: 42px;
+  }}
+  :where(#rosteredit-{uid} .roster-bot-image) {{
+    width: 48px;
+    min-width: 48px;
+    padding: 0 8px;
+  }}
+  :where(#rosteredit-{uid} .roster-bot-thumb) {{
+    display: block;
+    width: 36px;
+    height: 36px;
+    object-fit: cover;
+    border-radius: 4px;
+  }}
+  :where(#rosteredit-{uid} .roster-available-name) {{
+    color: var(--modal-muted);
+    opacity: 0.78;
+  }}
+  :where(#rosteredit-{uid} input,
+  #rosteredit-{uid} select) {{
+    box-sizing: border-box;
+    min-height: 30px;
+    color: var(--modal-heading);
+    background: var(--modal-surface);
+    border: 1px solid var(--modal-control-border);
+    border-radius: var(--modal-control-radius);
+    font: inherit;
+    font-size: {MODAL_CONTROL_SIZE}px;
+  }}
+  :where(#rosteredit-{uid} input) {{
+    width: 150px;
+    padding: 0 10px;
+  }}
+  :where(#rosteredit-{uid} input::placeholder) {{
+    color: var(--modal-placeholder);
+  }}
+  :where(#rosteredit-{uid} select) {{
+    width: 104px;
+    padding: 0 28px 0 10px;
+    cursor: pointer;
+  }}
+  :where(#rosteredit-{uid} input:focus,
+  #rosteredit-{uid} select:focus) {{
+    background: var(--modal-row-hover-bg);
+    border-color: var(--modal-row-hover-border);
+    outline: none;
+  }}
+  :where(#rosteredit-{uid} .roster-error) {{
+    min-height: 16px;
+    margin-top: 2px;
+    color: var(--modal-error);
+    font-size: {MODAL_DESC_SIZE}px;
+  }}
+  :where(#rosteredit-{uid} .roster-error:empty) {{
+    display: none;
+  }}
+  :where(#rosteredit-{uid} .roster-actions) {{
+    display: flex;
+    justify-content: center;
+    gap: 10px;
+    padding-top: 8px;
+  }}
+  :where(#rosteredit-{uid} .roster-ok) {{
+    box-sizing: border-box;
+    min-width: 96px;
+    min-height: 40px;
+    padding: 0 16px;
+    color: var(--modal-heading);
+    background: var(--modal-ok-bg);
+    border: 1px solid var(--modal-ok-border);
+    border-radius: var(--modal-control-radius);
+    font: inherit;
+    font-size: {MODAL_CONTROL_SIZE}px;
+    font-weight: {MODAL_CONTROL_WEIGHT};
+    cursor: pointer;
+  }}
+  :where(#rosteredit-{uid} .roster-ok:hover,
+  #rosteredit-{uid} .roster-ok:focus) {{
+    background: var(--modal-hover-bg);
+    border-color: var(--modal-hover-border);
+    outline: none;
+  }}
+</style>
+<section id="rosteredit-{uid}" class="atlantis-modal atlantis-modal-roster" aria-label="Roster editor">
+  {heading_block}
+  <table class="roster-table">
+    <thead>
+      <tr>
+        <th scope="col"></th>
+        <th scope="col">Bot</th>
+        <th scope="col">State</th>
+        <th scope="col">Name</th>
+      </tr>
+    </thead>
+    <tbody>
+    {"".join(rows_html)}
+    </tbody>
+  </table>
+  <div id="roster-error-{uid}" class="roster-error" aria-live="polite"></div>
+  <div class="roster-actions">
+    <button type="button" class="roster-ok">Continue</button>
+  </div>
+</section>
+"""
+    modal_id = await atlantis.client_modal(html, title="Roster")
+    atlantis.session_shared.set(f"{roster_modal_id}:modal_id", modal_id)
+    exec_shell_js = json.dumps(atlantis.get_exec_shell_path())
+    script = f"""
+(function() {{
+  var settled = false;
+  var observer = null;
+  function cleanup() {{ if (observer) {{ try {{ observer.disconnect(); }} catch (e) {{}} observer = null; }} }}
+  function reveal(root) {{
+    root.style.visibility = "visible";
+    root.classList.add("roster-edit-ready");
+  }}
+  function markHost(host) {{
+    if (!host) return;
+    if (!host.id) host.id = "roster-edit-panel-{uid}";
+    host.classList.add("roster-edit-panel");
+    host.dataset.modalKind = "roster-edit";
+    host.dataset.rosterEditUid = "{uid}";
+  }}
+  function centerDialog(root, shouldReveal) {{
+    var host = null;
+    var node = root;
+    for (var i = 0; i < 8 && node && node !== document.body; i++) {{
+      var style = window.getComputedStyle(node);
+      var rect = node.getBoundingClientRect();
+      var fillsViewport = rect.width >= window.innerWidth * 0.9 && rect.height >= window.innerHeight * 0.9;
+      if ((style.position === "fixed" || style.position === "absolute") && !fillsViewport) {{
+        host = node;
+        break;
+      }}
+      node = node.parentElement;
+    }}
+    if (!host) {{
+      if (shouldReveal) reveal(root);
+      return;
+    }}
+    markHost(host);
+    host.style.minWidth = "0";
+    host.style.width = "auto";
+    var preRect = host.getBoundingClientRect();
+    var rootRect = root.getBoundingClientRect();
+    var hostExtraWidth = Math.max(0, Math.ceil(preRect.width - rootRect.width));
+    var targetWidth = Math.ceil(root.scrollWidth + hostExtraWidth);
+    var viewportMax = Math.max(0, window.innerWidth - 32);
+    host.style.width = Math.min(targetWidth, viewportMax) + "px";
+    host.style.maxWidth = "calc(100vw - 32px)";
+    host.style.left = "50%";
+    host.style.right = "auto";
+    host.style.bottom = "auto";
+    host.style.margin = "0";
+    var adjustedRect = host.getBoundingClientRect();
+    var viewportMargin = 16;
+    var centeredTop = Math.round((window.innerHeight - adjustedRect.height) / 2);
+    var maxTop = Math.max(viewportMargin, window.innerHeight - adjustedRect.height - viewportMargin);
+    var clampedTop = Math.min(Math.max(viewportMargin, centeredTop), maxTop);
+    host.style.top = clampedTop + "px";
+    host.style.transform = "translateX(-50%)";
+    if (shouldReveal) reveal(root);
+  }}
+  function scheduleCenter(root, onReady) {{
+    centerDialog(root, false);
+    requestAnimationFrame(function() {{
+      centerDialog(root, false);
+      setTimeout(function() {{
+        centerDialog(root, true);
+        // Only now is the panel visible; focusing before reveal silently
+        // does nothing, since a hidden element cannot take focus.
+        if (onReady) onReady();
+      }}, 180);
+    }});
+  }}
+  function focusFirstHumanName(root) {{
+    var input = root.querySelector('.roster-row[data-state="human"] .roster-name input');
+    if (input) {{
+      input.focus({{ preventScroll: true }});
+      input.select();
+      return;
+    }}
+    var firstSelect = root.querySelector(".roster-row select");
+    if (firstSelect) firstSelect.focus({{ preventScroll: true }});
+  }}
+  async function send(action, payload) {{
+    if (settled) return;
+    if (!window._accessToken) return;
+    settled = true;
+    cleanup();
+    await sendChatter(window._accessToken, action, payload, {exec_shell_js});
+  }}
+  async function cancel() {{
+    try {{
+      await send("@roster_edit_modal_cancel", {{ roster_modal_id: {roster_modal_id_js} }});
+    }} catch (e) {{}}
+  }}
+  function error(message) {{
+    var node = document.getElementById("roster-error-{uid}");
+    if (node) node.textContent = message || "";
+  }}
+  function rowState(row) {{
+    return (row && row.getAttribute("data-state")) || "available";
+  }}
+  function rowName(row) {{
+    return (row && row.getAttribute("data-name")) || "";
+  }}
+  function nameCell(row) {{
+    return row ? row.querySelector(".roster-name") : null;
+  }}
+  function selectFor(row) {{
+    return row ? row.querySelector("select") : null;
+  }}
+  function setSelect(row, value) {{
+    var select = selectFor(row);
+    if (select) select.value = value || rowState(row);
+  }}
+  function renderName(row, shouldFocus) {{
+    var cell = nameCell(row);
+    if (!cell) return;
+    cell.textContent = "";
+    var state = row.getAttribute("data-pending-state") || rowState(row);
+    if (state === "human") {{
+      var input = document.createElement("input");
+      input.type = "text";
+      input.value = rowName(row);
+      input.placeholder = "Name";
+      input.maxLength = 200;
+      input.id = "roster-name-{uid}-" + (row.getAttribute("data-row-index") || "0");
+      input.setAttribute("aria-label", (row.getAttribute("data-slot-key") || "Slot") + " name");
+      input.addEventListener("keydown", function(event) {{
+        if (event.key === "Enter") {{
+          event.preventDefault();
+          commitHuman(row);
+        }} else if (event.key === "Escape") {{
+          event.preventDefault();
+          error("");
+          row.removeAttribute("data-pending-state");
+          setSelect(row, rowState(row));
+          renderName(row, false);
+        }}
+      }});
+      cell.appendChild(input);
+      if (shouldFocus) {{
+        input.focus({{ preventScroll: true }});
+        input.select();
+      }}
+      return;
+    }}
+    var span = document.createElement("span");
+    if (state === "available") {{
+      span.className = "roster-available-name";
+      span.textContent = "-";
+    }} else {{
+      span.textContent = rowName(row) || "-";
+    }}
+    cell.appendChild(span);
+  }}
+  function commitHuman(row) {{
+    var input = row && row.querySelector(".roster-name input");
+    var value = input ? input.value.trim() : "";
+    if (!value) {{
+      error("Enter a name for the human slot.");
+      if (input) input.focus({{ preventScroll: true }});
+      return;
+    }}
+    send("@roster_edit_modal_change", {{
+      roster_modal_id: {roster_modal_id_js},
+      slot_key: row ? (row.getAttribute("data-slot-key") || "") : "",
+      state: "human",
+      display_name: value
+    }});
+  }}
+  function commitPendingHuman(root) {{
+    var active = document.activeElement;
+    var row = active && active.closest ? active.closest(".roster-row") : null;
+    if (row && active.matches && active.matches(".roster-name input")) {{
+      commitHuman(row);
+      return true;
+    }}
+    row = Array.prototype.slice.call(root.querySelectorAll(".roster-row")).find(function(candidate) {{
+      return candidate.getAttribute("data-pending-state") === "human";
+    }});
+    if (row) {{
+      commitHuman(row);
+      return true;
+    }}
+    row = Array.prototype.slice.call(root.querySelectorAll(".roster-row")).find(function(candidate) {{
+      var input = candidate.querySelector(".roster-name input");
+      return input && input.value.trim() !== rowName(candidate);
+    }});
+    if (row) {{
+      commitHuman(row);
+      return true;
+    }}
+    return false;
+  }}
+  function bind() {{
+    var root = document.getElementById("rosteredit-{uid}");
+    if (!root) return;
+    scheduleCenter(root, function() {{ focusFirstHumanName(root); }});
+    Array.prototype.slice.call(root.querySelectorAll(".roster-row")).forEach(function(row) {{
+      renderName(row, false);
+    }});
+    Array.prototype.slice.call(root.querySelectorAll(".roster-row select")).forEach(function(select) {{
+      select.addEventListener("change", function() {{
+        var row = select.closest(".roster-row");
+        error("");
+        if (select.value === "human") {{
+          if (row) {{
+            row.setAttribute("data-pending-state", "human");
+            renderName(row, true);
+          }}
+          return;
+        }}
+        if (row) row.removeAttribute("data-pending-state");
+        send("@roster_edit_modal_change", {{
+          roster_modal_id: {roster_modal_id_js},
+          slot_key: row ? (row.getAttribute("data-slot-key") || "") : "",
+          state: select.value || "",
+          bot_sid: row ? (row.getAttribute("data-bot-sid") || "") : "",
+          display_name: ""
+        }});
+      }});
+    }});
+    var ok = root.querySelector(".roster-ok");
+    if (ok) {{
+      ok.addEventListener("click", function() {{
+        if (commitPendingHuman(root)) return;
+        send("@roster_edit_modal_ok", {{ roster_modal_id: {roster_modal_id_js} }});
+      }});
+    }}
+    observer = new MutationObserver(function() {{
+      if (!document.body.contains(root)) {{ cancel(); }}
+    }});
+    observer.observe(document.body, {{ childList: true, subtree: true }});
+  }}
+  requestAnimationFrame(function() {{ requestAnimationFrame(bind); }});
+}})()
+"""
+    await atlantis.client_script(script)
+    try:
+        return await future
+    finally:
+        atlantis.session_shared.remove(f"{roster_modal_id}:future")
+        atlantis.session_shared.remove(f"{roster_modal_id}:modal_id")
+
+
+async def _settle_roster_edit_modal(roster_modal_id: str, result: Optional[Dict[str, str]]) -> None:
+    modal_key = f"{roster_modal_id}:modal_id"
+    future_key = f"{roster_modal_id}:future"
+    modal_id = atlantis.session_shared.get(modal_key)
+    if modal_id:
+        await atlantis.client_modal_close(modal_id)
+        atlantis.session_shared.remove(modal_key)
+    future = atlantis.session_shared.get(future_key)
+    if future is None:
+        raise ValueError("Roster editor modal is no longer active")
+    if not future.done():
+        future.set_result(result)
+
+
+@public
+@visible
+async def roster_edit_modal_change(
+    roster_modal_id: str,
+    slot_key: str,
+    state: str,
+    display_name: Optional[str] = None,
+    bot_sid: Optional[str] = None,
+) -> None:
+    """Handle a roster editor state dropdown change."""
+    await _settle_roster_edit_modal(
+        roster_modal_id,
+        {
+            "action": "state",
+            "slot_key": str(slot_key or "").strip(),
+            "state": str(state or "").strip().lower(),
+            "display_name": str(display_name or "").strip(),
+            "bot_sid": str(bot_sid or "").strip(),
+        },
+    )
+
+
+@public
+@visible
+async def roster_edit_modal_ok(roster_modal_id: str) -> None:
+    """Handle the roster editor continue button."""
+    await _settle_roster_edit_modal(roster_modal_id, {"action": "ok"})
+
+
+@public
+@visible
+async def roster_edit_modal_cancel(roster_modal_id: str) -> None:
+    """Handle closing the roster editor without an explicit action."""
+    await _settle_roster_edit_modal(roster_modal_id, None)
+
+
+@visible
+async def _game_enter(game_name: str, game_key: str) -> str:
+    redirect_url = _game_window_redirect_url(game_name, game_key)
+    if redirect_url:
+        await silently(atlantis.client_log(f"Redirecting to game window: {redirect_url}"))
+        await atlantis.client_script(f"window.location.assign({redirect_url!r});")
+        return game_key
+    await atlantis.client_command("/cursor join", {"game_name": game_name, "game_key": game_key})
+    await game_init(game_name, game_key)
+    return game_key
+
+
+@visible
+def _game_window_redirect_url(game_name: str, game_key: str) -> Optional[str]:
+    meta = _game_read(game_name, game_key)
+    target_user_game_id = meta.get("user_game_id")
+    if target_user_game_id is None:
+        return None
+
+    current_user_game_id = atlantis.get_user_game_id()
+    if str(target_user_game_id) == str(current_user_game_id):
+        return None
+
+    sid = str(meta.get("owner") or atlantis.get_caller() or "").strip()
+    query = {"game": str(target_user_game_id)}
+    if sid:
+        query["sid"] = sid
+    return f"chat.html?{urlencode(query)}"
+
+
+async def _roster_edit(
+    game_name: str,
+    heading: str = "Edit Roster",
+) -> bool:
+    roster = await silent_command("@roster_list")
+    human_slots = [
+        row for row in roster
+        if _roster_row_state(row) == STATE_HUMAN
+        and str(row.get("key") or "").strip()
+    ]
+    if len(human_slots) == 1:
+        slot_key = str(human_slots[0]["key"]).strip()
+        result = await atlantis.client_command(
+            "@roster_bind",
+            {"slot_key": slot_key},
+        )
+        return not (isinstance(result, dict) and result.get("cancelled"))
+
+    while True:
+
+        modal_result = await _roster_edit_modal(game_name)
+        if modal_result is None:
+            return False
+
+        if modal_result.get("action") == "ok":
+            return True
+
+        slot_key = str(modal_result.get("slot_key") or "").strip()
+        if not slot_key:
+            return False
+
+        state = str(modal_result.get("state") or "").strip().lower()
+        if state not in STATE_KEYS:
+            continue
+
+        display_name = None
+        if state == "human":
+            display_name = str(modal_result.get("display_name") or "").strip()
+            if not display_name:
+                continue
+        # Choosing *which* bot fills an AI slot is not Chat's call: the bot
+        # arrives with its own config through roster_join_bot.
+        await atlantis.client_command(
+            "@roster_set_slot",
+            {
+                "slot_key": slot_key,
+                "state": state,
+                "display_name": display_name,
+            },
+        )
+
+
+@visible
+async def roster_edit(game_name: str) -> bool:
+    return await _roster_edit(game_name)
+
+
+def _camera_current_target(game_name: str, game_key: str) -> Dict[str, str]:
+    terminal_key = atlantis.get_terminal_key()
+    if not terminal_key:
+        return {}
+    entry = _load_cameras(game_name, game_key).get(terminal_key)
+    if not isinstance(entry, dict):
+        return {}
+    target_type = str(entry.get("target_type") or "").strip()
+    if target_type == "location":
+        return {
+            "target_type": "location",
+            "location": str(entry.get("location") or "").strip(),
+        }
+    if target_type == "slot":
+        return {
+            "target_type": "slot",
+            "slot_key": str(entry.get("slot_key") or "").strip(),
+        }
+    return {}
+
+
+def _camera_location_label(game_name: str, location: str) -> str:
+    try:
+        return load_location(game_name, location).get("displayName") or location
+    except ValueError:
+        return location
+
+
+async def _camera_mode_dialog(
+    current: Dict[str, str],
+    *,
+    has_locations: bool,
+    has_slots: bool,
+) -> str:
+    """Ask which kind of thing this terminal's camera should watch."""
+    choices = [
+        {
+            "id": "slot",
+            "text": "Roster slot",
+            "description": "Follow a roster slot as it moves." if has_slots else "No roster slots available.",
+            "disabled": not has_slots,
+        },
+        {
+            "id": "location",
+            "text": "Location",
+            "description": "Watch a fixed place in the scene." if has_locations else "No locations available.",
+            "disabled": not has_locations,
+        },
+    ]
+    if not has_slots and not has_locations:
+        raise RuntimeError("No camera targets found")
+
+    choice = await modal_radio(
+        choices,
+        title="Camera",
+        heading="Camera",
+        current_id=str(current.get("target_type") or ""),
+    )
+    return str(choice.get("id") or "")
+
+
+def _camera_slot_choices(game_name: str, roster: list, current: Dict[str, str]) -> list[Dict[str, str]]:
+    choices = []
+    current_slot = current.get("slot_key") if current.get("target_type") == "slot" else ""
+    for row in roster:
+        slot_key = str(row.get("key") or "").strip()
+        if not slot_key:
+            continue
+        state = _roster_row_state(row)
+        name = _roster_row_label(row)
+        label = slot_key
+        details = [state]
+        if name and name != "-":
+            details.append(name)
+        bot_sid = str(row.get("bot_sid") or "").strip()
+        if bot_sid and bot_sid not in details:
+            details.append(bot_sid)
+        location = str(row.get("location") or "").strip()
+        if location:
+            details.append(f"at {_camera_location_label(game_name, location)}")
+        choices.append({
+            "id": slot_key,
+            "text": label,
+            "description": " - ".join(details),
+            "slot_key": slot_key,
+        })
+    return choices
+
+
+# Camera mode is pinned to roster-slot for now, so setup never asks which kind
+# of thing to watch. Set this to None to bring the mode dialog back; the
+# location branch in _camera_edit is what that dialog selects between and is
+# deliberately left intact and working.
+CAMERA_PINNED_MODE: Optional[str] = "slot"
+
+
+def _first_human_slot_key(roster: list) -> str:
+    """The slot the user is most likely to want to watch: their own."""
+    for row in roster:
+        if _roster_row_state(row) == STATE_HUMAN:
+            return str(row.get("key") or "").strip()
+    return ""
+
+
+async def _camera_edit(game_name: str, roster: Optional[list] = None, game_key: Optional[str] = None) -> bool:
+    game_key = str(game_key or game_require_current(game_name)).strip()
+    roster_rows = roster if roster is not None else await silent_command("@roster_list")
+    current = _camera_current_target(game_name, game_key)
+    has_locations = bool(_leaf_location_keys(game_name))
+    slot_choices = _camera_slot_choices(game_name, roster_rows, current)
+    if not has_locations and not slot_choices:
+        raise RuntimeError("No camera targets found")
+
+    # The loop exists only for backing *up* out of a target picker. Answering a
+    # picker is terminal: the camera is bound and we return, rather than
+    # bouncing the user back to the mode dialog they just came from.
+    while True:
+        current = _camera_current_target(game_name, game_key)
+        terminal_key = atlantis.get_terminal_key() or ""
+        cameras = _load_cameras(game_name, game_key)
+        await silently(atlantis.client_log(
+            "camera_edit redraw "
+            f"game_key={game_key!r} session_key={atlantis.get_session_key()!r} "
+            f"terminal_key={terminal_key!r} camera_keys={sorted(cameras.keys())!r} "
+            f"current={current!r}"
+        ))
+        slot_choices = _camera_slot_choices(game_name, roster_rows, current)
+        if CAMERA_PINNED_MODE:
+            # Degrade to location only if the pinned mode is impossible; the
+            # "neither exists" case already raised above.
+            mode = CAMERA_PINNED_MODE if slot_choices else "location"
+        else:
+            try:
+                mode = await _camera_mode_dialog(
+                    current,
+                    has_locations=has_locations,
+                    has_slots=bool(slot_choices),
+                )
+            except ModalGoBack:
+                return False
+        mode = str(mode or "").strip().lower()
+
+        if mode == "location":
+            current_location = ""
+            if current.get("target_type") == "location":
+                current_location = str(current.get("location") or "")
+            location = await _location_pick_dialog(game_name,
+                title="Location",
+                heading="Select location",
+                current_location=current_location,
+            )
+            if not location:
+                continue
+            await camera_bind(game_name, game_key, location)
+            return True
+
+        if mode == "slot":
+            current_slot = current.get("slot_key") if current.get("target_type") == "slot" else ""
+            # Nothing bound yet means this is setup, where the user has no
+            # opinion to override: take the human slot and ask nothing. Once a
+            # camera exists the call is a deliberate change, so it still asks.
+            if not current_slot:
+                human_slot = _first_human_slot_key(roster_rows)
+                if human_slot:
+                    await silently(atlantis.client_log(
+                        f"camera_edit: binding to first human slot {human_slot!r} without prompting"
+                    ))
+                    await camera_follow(game_name, game_key, human_slot)
+                    return True
+
+            try:
+                choice = await modal_radio(
+                    slot_choices,
+                    title="Camera",
+                    heading="Select roster slot",
+                    current_id=str(current_slot or ""),
+                )
+            except ModalGoBack:
+                if CAMERA_PINNED_MODE:
+                    # No mode dialog to go back to — backing out ends the flow.
+                    return False
+                continue
+            slot_key = str(choice.get("slot_key") or choice.get("id") or "").strip()
+            if not slot_key:
+                continue
+            await camera_follow(game_name, game_key, slot_key)
+            return True
+        raise ValueError(f"Unknown camera target mode: {mode!r}")
+
+
+@visible
+async def camera_edit(game_name: str) -> bool:
+    return await _camera_edit(game_name)
+
+
+@public
+async def game_join(game_name: str, require_other_owner: bool = False) -> Dict[str, Any]:
+    """Join existing game"""
+    entered_game_key = await modal_string(
+        "Enter game key:",
+        submit_label="Next",
+        title="Game",
+        submitting_label="Checking...",
+        empty_error="Enter the game key to continue.",
+        autocomplete="off",
+    )
+    if entered_game_key is None:
+        return {"cancelled": True}
+    game_key = str(entered_game_key or "").strip()
+    if not game_key:
+        raise ValueError("game_key required")
+
+    meta = _game_read(game_name, game_key)
+    if require_other_owner and atlantis.get_caller() == meta.get("owner", ""):
+        raise PermissionError("Join game requires a game owned by someone else")
+    return await _game_join_or_prompt(game_name, game_key, meta)
+
+
+async def _game_join_or_prompt(game_name: str, game_key: str, meta: Dict[str, Any]) -> Dict[str, Any]:
+    session_key = atlantis.get_session_key()
+    if not session_key:
+        raise RuntimeError("No session key in this call context")
+    if _caller_is_member(meta, session_key) or atlantis.get_caller() == meta.get("owner", ""):
+        return await _game_join_authorized(game_name, game_key, meta)
+
+    while True:
+        password = await modal_string(
+            "Enter game password:",
+            submit_label="Join",
+            title=f"Game {game_key}",
+            submitting_label="Joining...",
+            empty_error="Enter the password to continue.",
+            input_type="password",
+            autocomplete="current-password",
+        )
+        if password is None:
+            return {"cancelled": True}
+
+        if meta.get('join_password') == password:
+            return await _game_join_authorized(game_name, game_key, meta)
+
+        await _game_password_error(game_key)
+
+
+@visible
+async def _game_password_error(game_key: str) -> None:
+    await modal_confirm(
+        "Incorrect password",
+        title=f"Game {game_key}",
+        cancel_label="",
+    )
+
+
+async def _game_join_authorized(game_name: str, game_key: str, meta: Dict[str, Any]) -> Dict[str, Any]:
+    members = meta.setdefault('members', {})
+    session_key = atlantis.get_session_key()
+    if not session_key:
+        raise RuntimeError("No session key in this call context")
+    already_member = session_key in members
+    if not already_member:
+        add_caller_membership(members)
+    _game_update(game_name, game_key, meta)
+    if already_member:
+        await silently(atlantis.client_log(f"user already in game: {game_key}"))
+    else:
+        await atlantis.client_log(
+            f"✅ {atlantis.get_caller() or atlantis.get_session_key()} joined game {game_key}"
+        )
+    await _game_enter(game_name, game_key)
+    return {"game_key": game_key}
+
+
+def roster_exists(game_name: str, game_key: str) -> bool:
+    """Whether this game has a roster yet; a game init script creates it if not."""
+    return os.path.isfile(os.path.join(require_membership(game_name, game_key), "roster.json"))
+
+
+async def start_owned_stopped_game(game_name: str, game_key: str) -> None:
+    """Start the game if the caller owns it and it is stopped.
+
+    Setting a game up is already the decision to play it, so the owner does
+    not get asked again — game_stop is there for anyone who wants it stopped.
+    """
+    meta = _game_read(game_name, game_key)
+    if (
+        atlantis.get_caller() == meta.get("owner")
+        and str(meta.get("state") or GAME_STATE_STOPPED).strip().lower() == GAME_STATE_STOPPED
+    ):
+        await game_start(game_name, game_key)
+
+
+def _game_init_script(game_name: str) -> ModuleType:
+    """Import <game_name>/init.py, the game's own setup flow."""
+    script = game_path(game_name, "init.py")
+    if not os.path.isfile(script):
+        raise FileNotFoundError(f"Game {game_name!r} has no init script: {script}")
+    return importlib.import_module(f"{__package__}.{game_name}.init")
+
+
+@public
+async def game_init(game_name: str, game_key: str):
+    """Idempotent game setup: shared wiring here, then the game's own init script."""
+
+    await silently(atlantis.client_log("*** GAME INIT ***"))
+
+    # make sure game exists
+    require_membership(game_name, game_key)
+    if not atlantis.get_session_key():
+        raise RuntimeError("No session key in this call context")
+
+    # Cursor join has selected the remote; configure both callbacks on entry.
+    await atlantis.client_command("/callback set preflight auto")
+    await atlantis.client_command("/callback set chat auto")
+
+    callbacks = await atlantis.client_command("/callback list")
+    chat_row = next(row for row in callbacks if row["mode"] == "chat")
+
+    await silently(atlantis.client_log(f"chat callback: toolPath={chat_row['toolPath']!r} filename={chat_row['filename']!r}"))
+
+    await _game_init_script(game_name).game_init(game_name, game_key)

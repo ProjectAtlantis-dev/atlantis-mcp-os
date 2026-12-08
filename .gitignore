@@ -1,0 +1,114 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Node.js
+node_modules/
+npm-debug.log
+yarn-debug.log
+yarn-error.log
+.npm
+.yarn-integrity
+.env*
+
+# Editor directories and files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+*.pid
+
+*.OLD
+# Dynamic functions are user code by default. The repository's Home, Chat, Bot,
+# Setup, Media, and Demo apps are tracked. Other apps (e.g. Terrain) are their own
+# repositories cloned into dynamic_functions/.
+python-server/dynamic_functions/*
+!python-server/dynamic_functions/README.md
+!python-server/dynamic_functions/Home/
+!python-server/dynamic_functions/Home/**
+python-server/dynamic_functions/Home/__pycache__/
+python-server/dynamic_functions/Home/*.py[cod]
+!python-server/dynamic_functions/Chat/
+!python-server/dynamic_functions/Chat/**
+python-server/dynamic_functions/Chat/__pycache__/
+python-server/dynamic_functions/Chat/**/__pycache__/
+python-server/dynamic_functions/Chat/**/*.py[cod]
+python-server/dynamic_functions/Chat/api_payload.json
+!python-server/dynamic_functions/Bot/
+!python-server/dynamic_functions/Bot/**
+python-server/dynamic_functions/Bot/**/__pycache__/
+python-server/dynamic_functions/Bot/**/*.py[cod]
+!python-server/dynamic_functions/Setup/
+!python-server/dynamic_functions/Setup/**
+python-server/dynamic_functions/Setup/**/__pycache__/
+python-server/dynamic_functions/Setup/**/*.py[cod]
+!python-server/dynamic_functions/Media/
+!python-server/dynamic_functions/Media/**
+python-server/dynamic_functions/Media/**/__pycache__/
+python-server/dynamic_functions/Media/**/*.py[cod]
+!python-server/dynamic_functions/Demo/
+!python-server/dynamic_functions/Demo/**
+python-server/dynamic_functions/Demo/**/__pycache__/
+python-server/dynamic_functions/Demo/**/*.py[cod]
+# Users/<caller>/ holds uploaded media shared by the media apps and is not tracked.
+python-server/dynamic_functions/Users/
+# Secrets. The global .env* rule is undone by the !<App>/** rules above, so
+# re-ignore it here. Must come after them - last matching rule wins.
+python-server/dynamic_functions/**/.env*
+# Chat/<game name>/Game holds static content (locations, scenes) and is tracked.
+# Chat/<game name>/Data holds live per-game state and is not.
+python-server/dynamic_functions/Chat/*/Data/
+
+# Scratch folders are personal notepads, never shipped. Must come after the
+# un-ignore rules above - last matching rule wins.
+scratch/
+
+python-server/dynamic_functions copy/*
+python-server/dynamic_functions.TEST/
+
+python-server/dynamic_servers/*
+!python-server/dynamic_servers/weather.json
+python-server/runServer?*
+python-server/runMyServer
+python-server/*.bat
+python-server/server_uuid
+
+log/
+
+*.db
+*.db-*
+python-server/**/*.json
+!python-server/pyrightconfig.json
+python-server/**/*.log
+# Chat/<game name>/Game content is config-as-JSON (location config.json, Scenes/*.json);
+# Bot/<sid>/ holds bot config.json. Must come after the blanket json rule
+# above - last matching rule wins.
+!python-server/dynamic_functions/Chat/*/Game/**/*.json
+!python-server/dynamic_functions/Bot/**/*.json
+
+
+python-server/dynamic_functions copy 2/
+python-server/dynamic_functions copy/
+python-server/dynamic_functions/Chat/.DS_Store
+python-server/dynamic_functions/Chat/Setup/.DS_Store
+python-server/dynamic_functions/Chat/Greenland/.DS_Store

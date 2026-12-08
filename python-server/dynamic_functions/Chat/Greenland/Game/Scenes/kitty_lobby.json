@@ -1,0 +1,35 @@
+{
+  "description": "Kitty runs the desk with Natalie, Taffy and Sven on shift while a human plays Chad in the lobby",
+  "slots": [
+    {
+      "key": "Kitty",
+      "bot_sid": "kitty",
+      "state": "ai",
+      "defaultLocation": "Lobby"
+    },
+    {
+      "key": "Natalie",
+      "bot_sid": "natalie",
+      "state": "ai",
+      "defaultLocation": "Kitchen"
+    },
+    {
+      "key": "Taffy",
+      "bot_sid": "taffy",
+      "state": "ai",
+      "defaultLocation": "Kitchen"
+    },
+    {
+      "key": "Sven",
+      "bot_sid": "sven",
+      "state": "ai",
+      "defaultLocation": "SecurityOffice"
+    },
+    {
+      "key": "Chad",
+      "bot_sid": "chad",
+      "state": "human",
+      "defaultLocation": "Lobby"
+    }
+  ]
+}

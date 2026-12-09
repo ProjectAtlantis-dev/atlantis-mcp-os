@@ -32,7 +32,7 @@ import traceback
 from collections import defaultdict
 
 # Version
-SERVER_VERSION = "5.0.0"
+SERVER_VERSION = "6.0.0"
 MCP_SDK_VERSION = importlib.metadata.version("mcp")
 
 # Tool list display column widths

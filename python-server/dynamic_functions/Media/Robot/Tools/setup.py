@@ -6,7 +6,9 @@ status call after."""
 import asyncio
 import json
 import logging
+import os
 import shutil
+import signal
 import subprocess
 import urllib.error
 import urllib.request
@@ -23,23 +25,31 @@ from dynamic_functions.Media.Robot.main import (
     LLAMA_CPP_REPO,
     LLAMA_SERVER_PATH,
     MEDIA_ENV_PATH,
+    RUN_VISION_LOG_PATH,
+    RUN_VISION_PATH,
     TYPESAFE_KEYS_URL,
     TYPESAFE_MODELS_URL,
     VISION_DOWNLOAD_LOG_PATH,
     VISION_MODEL_FILES,
     VISION_MODEL_PATH,
     VISION_MODEL_REPO,
+    caption_configured,
     git,
+    http_get,
     key_digest,
     now,
     open_tab,
     read_json,
     tail,
     vision_download_state,
+    vision_server_pid,
     write_json,
 )
 
 logger = logging.getLogger("dynamic_function")
+
+VISION_STARTUP_TIMEOUT_SECONDS = 60
+VISION_SHUTDOWN_TIMEOUT_SECONDS = 10
 
 
 @visible
@@ -121,6 +131,171 @@ async def download_vision_model():
     finally:
         log_file.close()
     return f"Started downloading the vision model into {VISION_MODEL_PATH}; the Media status shows progress."
+
+
+@visible
+async def start_vision_server():
+    """
+    Start the local llama.cpp vision server (runVision) in the background and
+    wait until it is listening for image descriptions.
+    """
+    logger.info("Executing start_vision_server...")
+
+    if not caption_configured():
+        raise RuntimeError(f"{MEDIA_ENV_PATH} is not configured; call configure_image_descriptions first.")
+    if not LLAMA_SERVER_PATH.is_file():
+        raise RuntimeError(f"llama.cpp is not built ({LLAMA_SERVER_PATH} does not exist); call install_llama_cpp first.")
+    model_state = vision_download_state()
+    if not model_state["done"]:
+        raise RuntimeError(f"The vision model is not downloaded yet: {model_state['state']}")
+    if not RUN_VISION_PATH.is_file():
+        raise RuntimeError(f"Vision server script not found: {RUN_VISION_PATH}")
+
+    base_url = CAPTION_SETTINGS["CAPTION_BASE_URL"]
+    health_url = base_url.removesuffix("/v1") + "/health"
+
+    already_starting = False
+    try:
+        status, _ = await http_get(health_url)
+    except urllib.error.URLError:
+        already_starting = vision_server_pid() is not None
+    else:
+        if status == 200:
+            return f"The vision server is already running at {base_url}."
+        already_starting = True
+
+    proc: subprocess.Popen | None = None
+    if not already_starting:
+        await atlantis.client_log(f"Starting vision server ({RUN_VISION_PATH})...")
+        # Its own session, so it outlives this call and a restart of this server.
+        # runVision pipes llama-server output through tee into runVision.log.
+        proc = subprocess.Popen(
+            ["bash", str(RUN_VISION_PATH)],
+            cwd=str(RUN_VISION_PATH.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + VISION_STARTUP_TIMEOUT_SECONDS
+    last_http_status: int | None = None
+    while loop.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            log_tail = (
+                tail(RUN_VISION_LOG_PATH.read_text(errors="replace"))
+                if RUN_VISION_LOG_PATH.is_file()
+                else "(no log output)"
+            )
+            raise RuntimeError(
+                f"{RUN_VISION_PATH} exited before becoming ready (exit {proc.returncode}):\n{log_tail}"
+            )
+        try:
+            status, _ = await http_get(health_url)
+        except urllib.error.URLError:
+            pass
+        else:
+            last_http_status = status
+            if status == 200:
+                if proc is not None:
+                    checks = read_json(CHECKS_PATH)
+                    checks["visionServer"] = {
+                        "pgid": proc.pid,
+                        "startedBySetup": True,
+                        "verifiedAt": now(),
+                    }
+                    write_json(CHECKS_PATH, checks)
+                if already_starting:
+                    return f"The vision server is listening at {base_url}."
+                return f"Started the vision server; it is listening at {base_url}."
+        await asyncio.sleep(1)
+
+    if last_http_status is not None:
+        if proc is not None:
+            checks = read_json(CHECKS_PATH)
+            checks["visionServer"] = {
+                "pgid": proc.pid,
+                "startedBySetup": True,
+                "startedAt": now(),
+            }
+            write_json(CHECKS_PATH, checks)
+        return (
+            f"The vision server is still loading its model at {base_url} "
+            f"(HTTP {last_http_status})."
+        )
+    log_tail = (
+        tail(RUN_VISION_LOG_PATH.read_text(errors="replace"))
+        if RUN_VISION_LOG_PATH.is_file()
+        else "(no log output)"
+    )
+    raise RuntimeError(
+        f"Vision server did not respond at {health_url} within {VISION_STARTUP_TIMEOUT_SECONDS}s:\n{log_tail}"
+    )
+
+
+@visible
+async def stop_vision_server():
+    """
+    Shut down the background llama.cpp vision server so the user can start
+    python-server/runVision themselves in their own terminal.
+    """
+    logger.info("Executing stop_vision_server...")
+
+    base_url = CAPTION_SETTINGS["CAPTION_BASE_URL"]
+    health_url = base_url.removesuffix("/v1") + "/health"
+    checks = read_json(CHECKS_PATH)
+    saved = checks.get("visionServer") or {}
+
+    http_answered = False
+    was_healthy = False
+    try:
+        status, _ = await http_get(health_url)
+    except urllib.error.URLError:
+        pass
+    else:
+        http_answered = True
+        was_healthy = status == 200
+
+    pid = vision_server_pid()
+    if pid is None:
+        if http_answered:
+            raise RuntimeError(
+                f"Something is still answering at {health_url}, but no local {LLAMA_SERVER_PATH} "
+                f"process on port 8093 was found."
+            )
+        if saved.get("startedBySetup"):
+            checks.pop("visionServer", None)
+            write_json(CHECKS_PATH, checks)
+        return "The vision server is not running."
+
+    pgid = os.getpgid(pid)
+    try:
+        if saved.get("startedBySetup") and saved.get("pgid") == pgid:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + VISION_SHUTDOWN_TIMEOUT_SECONDS
+    while loop.time() < deadline:
+        if vision_server_pid() is None:
+            if was_healthy or saved.get("verifiedAt"):
+                checks["visionServer"] = {"handedOffAt": now()}
+            else:
+                checks.pop("visionServer", None)
+            write_json(CHECKS_PATH, checks)
+            return (
+                f"Stopped the vision server. The user can start it themselves in a terminal with: "
+                f"{RUN_VISION_PATH}"
+            )
+        await asyncio.sleep(0.25)
+
+    raise RuntimeError(
+        f"Vision server (pid {pid}) did not exit within {VISION_SHUTDOWN_TIMEOUT_SECONDS}s after SIGTERM."
+    )
 
 
 @visible

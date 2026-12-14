@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import urllib.error
 import urllib.request
@@ -22,8 +23,9 @@ logger = logging.getLogger("dynamic_function")
 
 MEDIA_PATH = Path(__file__).absolute().parents[1]
 MEDIA_ENV_PATH = MEDIA_PATH / ".env"
-# python-server/runVision, which the user starts by hand next to runServer
+# python-server/runVision, started by start_vision_server (or by hand next to runServer)
 RUN_VISION_PATH = Path(__file__).absolute().parents[3] / "runVision"
+RUN_VISION_LOG_PATH = RUN_VISION_PATH.with_name("runVision.log")
 LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp"
 LLAMA_CPP_PATH = Path.home() / "work" / "llama.cpp"
 LLAMA_SERVER_PATH = LLAMA_CPP_PATH / "build" / "bin" / "llama-server"
@@ -98,6 +100,12 @@ async def get_status(command_prefix: str, current_folder: str):
         lines.append(f"{number}. [{label}] {step['name']}: {step['state']}")
     if current is None:
         lines.append("Media is set up.")
+        if _setup_vision_server_running():
+            lines.append(
+                f"The vision server is still running in the background from setup. Offer to shut "
+                f"it down (call stop_vision_server if they want) so they can start "
+                f"{RUN_VISION_PATH} themselves in their own terminal next to runServer."
+            )
     else:
         lines.append(f"Next (Media step {current}): {steps[current - 1]['fix']}")
     return "\n".join(lines)
@@ -134,12 +142,23 @@ async def _check_vision_model() -> dict:
 async def _check_caption_server() -> dict:
     base_url = dotenv_values(MEDIA_ENV_PATH)["CAPTION_BASE_URL"]
     try:
-        status, _ = await _http_get(base_url.removesuffix("/v1") + "/health")
+        status, _ = await http_get(base_url.removesuffix("/v1") + "/health")
     except urllib.error.URLError:
+        if vision_server_pid() is not None:
+            return {"state": f"the vision server is starting up at {base_url}.",
+                    "fix": "tell the user it is still starting; this status shows when it is ready."}
+        info = read_json(CHECKS_PATH).get("visionServer")
+        if info and info.get("handedOffAt"):
+            return {
+                "state": (
+                    f"the vision server was verified and shut down on {info['handedOffAt']} "
+                    f"so the user can start {RUN_VISION_PATH} themselves."
+                ),
+                "fix": None,
+            }
         return {"state": f"the vision server is not running at {base_url}.", "fix": (
-            f"have the user open a new terminal and run {RUN_VISION_PATH}, the same way they run "
-            f"runServer, and leave it running. It is ready when it prints that the server is "
-            f"listening. End your turn and wait until they say it is running.")}
+            "call start_vision_server; it starts the local vision server in the background and "
+            "waits until it is listening.")}
     if status != 200:
         return {"state": f"the vision server at {base_url} is still loading its model (HTTP {status}).",
                 "fix": "tell the user it is still loading; this status shows when it is ready."}
@@ -206,6 +225,21 @@ def vision_download_state() -> dict:
     return {"done": False, "pid": None, "state": f"the vision model is not downloaded ({VISION_MODEL_PATH})."}
 
 
+def _setup_vision_server_running() -> bool:
+    info = read_json(CHECKS_PATH).get("visionServer")
+    return bool(info and info.get("startedBySetup") and vision_server_pid() is not None)
+
+
+def vision_server_pid() -> int | None:
+    """PID of the local llama-server vision process, or None if not running."""
+    proc = subprocess.run(
+        ["pgrep", "-f", f"{re.escape(str(LLAMA_SERVER_PATH))}.*--port 8093"],
+        capture_output=True, text=True,
+    )
+    pids = proc.stdout.split()
+    return int(pids[0]) if pids else None
+
+
 def key_digest(key: str) -> str:
     """Fingerprint of a key, so a replaced key gets checked again"""
     return hashlib.sha256(key.encode()).hexdigest()
@@ -256,7 +290,7 @@ def write_json(path: Path, data: dict) -> None:
     tmp.replace(path)
 
 
-async def _http_get(url: str) -> tuple[int, bytes]:
+async def http_get(url: str) -> tuple[int, bytes]:
     """(status, body) for any HTTP answer; URLError when nothing answers"""
     def get() -> tuple[int, bytes]:
         try:

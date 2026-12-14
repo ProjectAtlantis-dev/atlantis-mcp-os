@@ -1,7 +1,11 @@
 import asyncio
 import builtins
+import json
+import signal
 import sys
+import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -14,6 +18,8 @@ builtins.index = lambda fn: fn
 builtins.enter = lambda fn: fn
 builtins.exit = lambda fn: fn
 
+import dynamic_functions.Media.Robot.main as media_robot
+import dynamic_functions.Media.Robot.Tools.setup as media_setup
 import dynamic_functions.Setup.main as setup_main
 import dynamic_functions.Setup.Robot.main as setup_robot
 
@@ -63,6 +69,208 @@ class SetupOnboardingTests(unittest.TestCase):
     def test_setup_tools_folder_has_no_terrain_installer(self):
         install_file = PYTHON_SERVER / "dynamic_functions" / "Setup" / "Robot" / "Tools" / "install.py"
         self.assertFalse(install_file.exists())
+
+
+class MediaVisionServerTests(unittest.TestCase):
+    def test_check_caption_server_instructs_tool_call_when_stopped(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_robot, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+            mock.patch.object(media_robot, "dotenv_values", return_value={"CAPTION_BASE_URL": "http://127.0.0.1:8093/v1"}),
+            mock.patch.object(media_robot, "http_get", new=mock.AsyncMock(side_effect=urllib.error.URLError("refused"))),
+            mock.patch.object(media_robot, "vision_server_pid", return_value=None),
+        ):
+            result = asyncio.run(media_robot._check_caption_server())
+
+        self.assertIn("start_vision_server", result["fix"])
+        self.assertNotIn("open a new terminal", result["fix"])
+
+    def test_check_caption_server_stays_done_after_handoff(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_robot, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+            mock.patch.object(media_robot, "dotenv_values", return_value={"CAPTION_BASE_URL": "http://127.0.0.1:8093/v1"}),
+            mock.patch.object(media_robot, "http_get", new=mock.AsyncMock(side_effect=urllib.error.URLError("refused"))),
+            mock.patch.object(media_robot, "vision_server_pid", return_value=None),
+        ):
+            media_robot.CHECKS_PATH.write_text(
+                json.dumps({"visionServer": {"handedOffAt": "2026-12-14T18:00:00+00:00"}}),
+                encoding="utf-8",
+            )
+            result = asyncio.run(media_robot._check_caption_server())
+
+        self.assertIsNone(result["fix"])
+        self.assertIn("shut down", result["state"])
+
+    def test_check_caption_server_reports_starting_when_pid_exists(self):
+        with (
+            mock.patch.object(media_robot, "dotenv_values", return_value={"CAPTION_BASE_URL": "http://127.0.0.1:8093/v1"}),
+            mock.patch.object(media_robot, "http_get", new=mock.AsyncMock(side_effect=urllib.error.URLError("refused"))),
+            mock.patch.object(media_robot, "vision_server_pid", return_value=4242),
+        ):
+            result = asyncio.run(media_robot._check_caption_server())
+
+        self.assertIn("starting up", result["state"])
+        self.assertNotIn("start_vision_server", result["fix"])
+
+    def test_media_status_offers_shutdown_when_setup_vision_server_running(self):
+        done_steps = [{"name": f"step {i}", "done": True, "waitsOn": None, "state": "ok", "fix": None} for i in range(1, 6)]
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_robot, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+            mock.patch.object(media_robot, "check_steps", new=mock.AsyncMock(return_value=done_steps)),
+            mock.patch.object(media_robot, "vision_server_pid", return_value=7777),
+        ):
+            media_robot.CHECKS_PATH.write_text(
+                json.dumps({"visionServer": {"pgid": 7777, "startedBySetup": True}}),
+                encoding="utf-8",
+            )
+            status = asyncio.run(media_robot.get_status("", "/alice/myServer/Setup"))
+
+        self.assertIn("Media is set up.", status)
+        self.assertIn("stop_vision_server", status)
+        self.assertIn(str(media_robot.RUN_VISION_PATH), status)
+
+    def test_media_status_does_not_offer_shutdown_after_handoff(self):
+        done_steps = [{"name": f"step {i}", "done": True, "waitsOn": None, "state": "ok", "fix": None} for i in range(1, 6)]
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_robot, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+            mock.patch.object(media_robot, "check_steps", new=mock.AsyncMock(return_value=done_steps)),
+            mock.patch.object(media_robot, "vision_server_pid", return_value=None),
+        ):
+            media_robot.CHECKS_PATH.write_text(
+                json.dumps({"visionServer": {"handedOffAt": "2026-12-14T18:00:00+00:00"}}),
+                encoding="utf-8",
+            )
+            status = asyncio.run(media_robot.get_status("", "/alice/myServer/Setup"))
+
+        self.assertIn("Media is set up.", status)
+        self.assertNotIn("stop_vision_server", status)
+
+    def test_start_vision_server_spawns_run_vision_and_waits_for_health(self):
+        fake_proc = mock.Mock()
+        fake_proc.pid = 7777
+        fake_proc.poll.return_value = None
+        http_get = mock.AsyncMock(side_effect=[
+            urllib.error.URLError("refused"),
+            (503, b"loading"),
+            (200, b'{"status":"ok"}'),
+        ])
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_setup, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+            mock.patch.object(media_setup, "caption_configured", return_value=True),
+            mock.patch.object(media_setup, "LLAMA_SERVER_PATH", Path(tmpdir) / "llama-server"),
+            mock.patch.object(media_setup, "RUN_VISION_PATH", Path(tmpdir) / "runVision"),
+            mock.patch.object(media_setup, "vision_download_state", return_value={"done": True, "pid": None, "state": "ok"}),
+            mock.patch.object(media_setup, "vision_server_pid", return_value=None),
+            mock.patch.object(media_setup, "http_get", new=http_get),
+            mock.patch.object(media_setup.atlantis, "client_log", new=mock.AsyncMock()),
+            mock.patch.object(media_setup.subprocess, "Popen", return_value=fake_proc) as popen_mock,
+            mock.patch.object(media_setup.asyncio, "sleep", new=mock.AsyncMock()),
+        ):
+            media_setup.LLAMA_SERVER_PATH.write_text("", encoding="utf-8")
+            media_setup.RUN_VISION_PATH.write_text("#!/bin/bash\n", encoding="utf-8")
+            message = asyncio.run(media_setup.start_vision_server())
+            saved = json.loads(media_setup.CHECKS_PATH.read_text(encoding="utf-8"))
+
+        self.assertIn("Started the vision server", message)
+        self.assertIn("listening at", message)
+        self.assertTrue(saved["visionServer"]["startedBySetup"])
+        self.assertEqual(saved["visionServer"]["pgid"], 7777)
+        popen_mock.assert_called_once_with(
+            ["bash", str(media_setup.RUN_VISION_PATH)],
+            cwd=str(media_setup.RUN_VISION_PATH.parent),
+            stdin=media_setup.subprocess.DEVNULL,
+            stdout=media_setup.subprocess.DEVNULL,
+            stderr=media_setup.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def test_stop_vision_server_kills_setup_session_and_records_handoff(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_setup, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+            mock.patch.object(media_setup, "http_get", new=mock.AsyncMock(return_value=(200, b"ok"))),
+            mock.patch.object(media_setup, "vision_server_pid", side_effect=[7778, None]),
+            mock.patch.object(media_setup.os, "getpgid", return_value=7777),
+            mock.patch.object(media_setup.os, "killpg") as killpg_mock,
+            mock.patch.object(media_setup.os, "kill") as kill_mock,
+            mock.patch.object(media_setup.asyncio, "sleep", new=mock.AsyncMock()),
+        ):
+            media_setup.CHECKS_PATH.write_text(
+                json.dumps({"visionServer": {"pgid": 7777, "startedBySetup": True}}),
+                encoding="utf-8",
+            )
+            message = asyncio.run(media_setup.stop_vision_server())
+            saved = json.loads(media_setup.CHECKS_PATH.read_text(encoding="utf-8"))
+
+        killpg_mock.assert_called_once_with(7777, signal.SIGTERM)
+        kill_mock.assert_not_called()
+        self.assertIn("Stopped the vision server", message)
+        self.assertIn(str(media_setup.RUN_VISION_PATH), message)
+        self.assertIn("handedOffAt", saved["visionServer"])
+        self.assertNotIn("startedBySetup", saved["visionServer"])
+
+    def test_stop_vision_server_kills_only_pid_when_not_started_by_setup(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_setup, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+            mock.patch.object(media_setup, "http_get", new=mock.AsyncMock(return_value=(200, b"ok"))),
+            mock.patch.object(media_setup, "vision_server_pid", side_effect=[9001, None]),
+            mock.patch.object(media_setup.os, "getpgid", return_value=9000),
+            mock.patch.object(media_setup.os, "killpg") as killpg_mock,
+            mock.patch.object(media_setup.os, "kill") as kill_mock,
+            mock.patch.object(media_setup.asyncio, "sleep", new=mock.AsyncMock()),
+        ):
+            message = asyncio.run(media_setup.stop_vision_server())
+
+        killpg_mock.assert_not_called()
+        kill_mock.assert_called_once_with(9001, signal.SIGTERM)
+        self.assertIn("Stopped the vision server", message)
+
+    def test_start_vision_server_noop_when_already_running(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_setup, "caption_configured", return_value=True),
+            mock.patch.object(media_setup, "LLAMA_SERVER_PATH", Path(tmpdir) / "llama-server"),
+            mock.patch.object(media_setup, "RUN_VISION_PATH", Path(tmpdir) / "runVision"),
+            mock.patch.object(media_setup, "vision_download_state", return_value={"done": True, "pid": None, "state": "ok"}),
+            mock.patch.object(media_setup, "http_get", new=mock.AsyncMock(return_value=(200, b"ok"))),
+            mock.patch.object(media_setup.subprocess, "Popen") as popen_mock,
+        ):
+            media_setup.LLAMA_SERVER_PATH.write_text("", encoding="utf-8")
+            media_setup.RUN_VISION_PATH.write_text("#!/bin/bash\n", encoding="utf-8")
+            message = asyncio.run(media_setup.start_vision_server())
+
+        self.assertIn("already running", message)
+        popen_mock.assert_not_called()
+
+    def test_start_vision_server_raises_when_process_exits_early(self):
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = 1
+        fake_proc.returncode = 1
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_setup, "caption_configured", return_value=True),
+            mock.patch.object(media_setup, "LLAMA_SERVER_PATH", Path(tmpdir) / "llama-server"),
+            mock.patch.object(media_setup, "RUN_VISION_PATH", Path(tmpdir) / "runVision"),
+            mock.patch.object(media_setup, "RUN_VISION_LOG_PATH", Path(tmpdir) / "runVision.log"),
+            mock.patch.object(media_setup, "vision_download_state", return_value={"done": True, "pid": None, "state": "ok"}),
+            mock.patch.object(media_setup, "vision_server_pid", return_value=None),
+            mock.patch.object(media_setup, "http_get", new=mock.AsyncMock(side_effect=urllib.error.URLError("refused"))),
+            mock.patch.object(media_setup.atlantis, "client_log", new=mock.AsyncMock()),
+            mock.patch.object(media_setup.subprocess, "Popen", return_value=fake_proc),
+        ):
+            media_setup.LLAMA_SERVER_PATH.write_text("", encoding="utf-8")
+            media_setup.RUN_VISION_PATH.write_text("#!/bin/bash\n", encoding="utf-8")
+            media_setup.RUN_VISION_LOG_PATH.write_text("fatal: out of memory\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                asyncio.run(media_setup.start_vision_server())
+
+        self.assertIn("exited before becoming ready", str(ctx.exception))
+        self.assertIn("fatal: out of memory", str(ctx.exception))
 
 
 if __name__ == "__main__":

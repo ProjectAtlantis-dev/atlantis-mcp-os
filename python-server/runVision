@@ -1,4 +1,5 @@
 #!/bin/bash
+set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # llama.cpp vision server for Media image descriptions (Media/.env CAPTION_BASE_URL http://127.0.0.1:8093/v1)
 # Qwen3-VL-8B-Instruct from https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF:

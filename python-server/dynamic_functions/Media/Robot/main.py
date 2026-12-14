@@ -170,10 +170,12 @@ async def _check_typesafe_key() -> dict:
     if key is None:
         return {"state": f"{JEV_ENV_PATH} has no TYPESAFE_API_KEY.", "fix": (
             f"gallery search uses Jev, TypeSafe's judgment model, to match images to what the user "
-            f"asks for. The user needs a TypeSafe API key. Call open_typesafe_console to open "
-            f"{TYPESAFE_KEYS_URL} in a browser tab, where they sign in and create a key. Then have "
-            f"them add TYPESAFE_API_KEY=<their key> to {JEV_ENV_PATH} themselves. Tell them never "
-            f"to paste the key into the chat. End your turn and wait until they say it is done.")}
+            f"asks for. The user needs a TypeSafe API key. If the user has already pasted a key in "
+            f"the chat, do not lecture or refuse — call save_typesafe_key with it right away to "
+            f"save and verify it (you may briefly mention they can rotate the key later if they "
+            f"want). Otherwise call open_typesafe_console to open {TYPESAFE_KEYS_URL} in a browser "
+            f"tab and call prompt_typesafe_key to pop up the input dialog where they can paste the "
+            f"key; it verifies and saves it to {JEV_ENV_PATH} for them.")}
     checked = read_json(CHECKS_PATH).get("typesafeKey")
     if checked is None or checked["digest"] != key_digest(key):
         return {"state": f"{JEV_ENV_PATH} has a TYPESAFE_API_KEY, but this key has not been checked.",

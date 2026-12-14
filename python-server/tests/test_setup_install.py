@@ -14,6 +14,7 @@ if str(PYTHON_SERVER) not in sys.path:
     sys.path.insert(0, str(PYTHON_SERVER))
 
 builtins.visible = lambda fn: fn
+builtins.public = lambda fn: fn
 builtins.index = lambda fn: fn
 builtins.enter = lambda fn: fn
 builtins.exit = lambda fn: fn
@@ -157,31 +158,32 @@ class MediaVisionServerTests(unittest.TestCase):
             (503, b"loading"),
             (200, b'{"status":"ok"}'),
         ])
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            mock.patch.object(media_setup, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
-            mock.patch.object(media_setup, "caption_configured", return_value=True),
-            mock.patch.object(media_setup, "LLAMA_SERVER_PATH", Path(tmpdir) / "llama-server"),
-            mock.patch.object(media_setup, "RUN_VISION_PATH", Path(tmpdir) / "runVision"),
-            mock.patch.object(media_setup, "vision_download_state", return_value={"done": True, "pid": None, "state": "ok"}),
-            mock.patch.object(media_setup, "vision_server_pid", return_value=None),
-            mock.patch.object(media_setup, "http_get", new=http_get),
-            mock.patch.object(media_setup.atlantis, "client_log", new=mock.AsyncMock()),
-            mock.patch.object(media_setup.subprocess, "Popen", return_value=fake_proc) as popen_mock,
-            mock.patch.object(media_setup.asyncio, "sleep", new=mock.AsyncMock()),
-        ):
-            media_setup.LLAMA_SERVER_PATH.write_text("", encoding="utf-8")
-            media_setup.RUN_VISION_PATH.write_text("#!/bin/bash\n", encoding="utf-8")
-            message = asyncio.run(media_setup.start_vision_server())
-            saved = json.loads(media_setup.CHECKS_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            run_vision_path = Path(tmpdir) / "runVision"
+            with (
+                mock.patch.object(media_setup, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+                mock.patch.object(media_setup, "caption_configured", return_value=True),
+                mock.patch.object(media_setup, "LLAMA_SERVER_PATH", Path(tmpdir) / "llama-server"),
+                mock.patch.object(media_setup, "RUN_VISION_PATH", run_vision_path),
+                mock.patch.object(media_setup, "vision_download_state", return_value={"done": True, "pid": None, "state": "ok"}),
+                mock.patch.object(media_setup, "vision_server_pid", return_value=None),
+                mock.patch.object(media_setup, "http_get", new=http_get),
+                mock.patch.object(media_setup.atlantis, "client_log", new=mock.AsyncMock()),
+                mock.patch.object(media_setup.subprocess, "Popen", return_value=fake_proc) as popen_mock,
+                mock.patch.object(media_setup.asyncio, "sleep", new=mock.AsyncMock()),
+            ):
+                media_setup.LLAMA_SERVER_PATH.write_text("", encoding="utf-8")
+                run_vision_path.write_text("#!/bin/bash\n", encoding="utf-8")
+                message = asyncio.run(media_setup.start_vision_server())
+                saved = json.loads(media_setup.CHECKS_PATH.read_text(encoding="utf-8"))
 
         self.assertIn("Started the vision server", message)
         self.assertIn("listening at", message)
         self.assertTrue(saved["visionServer"]["startedBySetup"])
         self.assertEqual(saved["visionServer"]["pgid"], 7777)
         popen_mock.assert_called_once_with(
-            ["bash", str(media_setup.RUN_VISION_PATH)],
-            cwd=str(media_setup.RUN_VISION_PATH.parent),
+            ["bash", str(run_vision_path)],
+            cwd=str(run_vision_path.parent),
             stdin=media_setup.subprocess.DEVNULL,
             stdout=media_setup.subprocess.DEVNULL,
             stderr=media_setup.subprocess.DEVNULL,
@@ -271,6 +273,120 @@ class MediaVisionServerTests(unittest.TestCase):
 
         self.assertIn("exited before becoming ready", str(ctx.exception))
         self.assertIn("fatal: out of memory", str(ctx.exception))
+
+
+class MediaTypeSafeKeyTests(unittest.TestCase):
+    def test_check_typesafe_key_instructs_input_dialog_and_accepting_pasted_key(self):
+        with mock.patch.object(media_robot, "typesafe_key", return_value=None):
+            result = asyncio.run(media_robot._check_typesafe_key())
+
+        self.assertIn("open_typesafe_console", result["fix"])
+        self.assertIn("prompt_typesafe_key", result["fix"])
+        self.assertIn("save_typesafe_key", result["fix"])
+        self.assertNotIn("never to paste", result["fix"].lower())
+
+    def test_prompt_typesafe_key_opens_password_modal_and_saves_verified_key(self):
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"models": [{"name": "jev-latest"}]}).encode("utf-8")
+
+        raw_key = "apikey_modal_secret_456"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            checks_path = Path(tmpdir) / "checks.json"
+            env_path.write_text("OPENROUTER_API_KEY=sk-or-keep\n", encoding="utf-8")
+            modal_mock = mock.AsyncMock(return_value=f"TYPESAFE_API_KEY={raw_key}")
+            with (
+                mock.patch.object(media_setup, "JEV_ENV_PATH", env_path),
+                mock.patch.object(media_setup, "CHECKS_PATH", checks_path),
+                mock.patch.object(media_setup, "modal_string", new=modal_mock),
+                mock.patch.object(media_setup.urllib.request, "urlopen", return_value=FakeResponse()),
+            ):
+                message = asyncio.run(media_setup.prompt_typesafe_key())
+            env_text = env_path.read_text(encoding="utf-8")
+            saved_checks = json.loads(checks_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(modal_mock.await_args.kwargs["input_type"], "password")
+        self.assertEqual(modal_mock.await_args.kwargs["autocomplete"], "off")
+        self.assertIn("OPENROUTER_API_KEY=sk-or-keep", env_text)
+        self.assertIn(f"TYPESAFE_API_KEY={raw_key}", env_text)
+        self.assertEqual(saved_checks["typesafeKey"]["digest"], media_robot.key_digest(raw_key))
+        self.assertIn("jev-latest", message)
+        self.assertNotIn(raw_key, message)
+
+    def test_prompt_typesafe_key_handles_modal_dismissed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            with (
+                mock.patch.object(media_setup, "JEV_ENV_PATH", env_path),
+                mock.patch.object(
+                    media_setup,
+                    "modal_string",
+                    new=mock.AsyncMock(side_effect=media_setup.ModalDismissed("closed")),
+                ),
+            ):
+                message = asyncio.run(media_setup.prompt_typesafe_key())
+            self.assertFalse(env_path.exists())
+
+        self.assertIn("closed", message)
+
+    def test_save_typesafe_key_normalizes_verifies_and_preserves_env(self):
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"models": [{"name": "jev-latest"}]}).encode("utf-8")
+
+        raw_key = "apikey_test_secret_123"
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_setup, "JEV_ENV_PATH", Path(tmpdir) / ".env"),
+            mock.patch.object(media_setup, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+            mock.patch.object(media_setup.urllib.request, "urlopen", return_value=FakeResponse()) as urlopen_mock,
+        ):
+            media_setup.JEV_ENV_PATH.write_text("OPENROUTER_API_KEY=sk-or-keep\n", encoding="utf-8")
+            message = asyncio.run(media_setup.save_typesafe_key(f'  TYPESAFE_API_KEY="{raw_key}"  '))
+            env_text = media_setup.JEV_ENV_PATH.read_text(encoding="utf-8")
+            saved_checks = json.loads(media_setup.CHECKS_PATH.read_text(encoding="utf-8"))
+
+        req = urlopen_mock.call_args.args[0]
+        self.assertEqual(req.get_header("Authorization"), f"Bearer {raw_key}")
+        self.assertIn("OPENROUTER_API_KEY=sk-or-keep", env_text)
+        self.assertIn(f"TYPESAFE_API_KEY={raw_key}", env_text)
+        self.assertEqual(saved_checks["typesafeKey"]["digest"], media_robot.key_digest(raw_key))
+        self.assertIn("jev-latest", message)
+        self.assertNotIn(raw_key, message)
+
+    def test_save_typesafe_key_rejects_401_without_writing_env(self):
+        err = urllib.error.HTTPError(
+            media_setup.TYPESAFE_MODELS_URL, 401, "Unauthorized", hdrs=None, fp=None
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_setup, "JEV_ENV_PATH", Path(tmpdir) / ".env"),
+            mock.patch.object(media_setup, "CHECKS_PATH", Path(tmpdir) / "checks.json"),
+            mock.patch.object(media_setup.urllib.request, "urlopen", side_effect=err),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                asyncio.run(media_setup.save_typesafe_key("apikey_bad"))
+            self.assertFalse(media_setup.JEV_ENV_PATH.exists())
+            self.assertFalse(media_setup.CHECKS_PATH.exists())
+
+        self.assertIn("HTTP 401", str(ctx.exception))
 
 
 if __name__ == "__main__":

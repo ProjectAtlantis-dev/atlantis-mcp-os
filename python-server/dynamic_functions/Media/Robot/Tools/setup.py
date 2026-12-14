@@ -17,6 +17,7 @@ import atlantis
 from dotenv import set_key
 
 from dynamic_functions.Chat.jev import JEV_ENV_PATH, typesafe_key
+from dynamic_functions.Home.modal import ModalDismissed, modal_string
 from dynamic_functions.Media.Robot.main import (
     CAPTION_SETTINGS,
     CHECKS_PATH,
@@ -311,17 +312,47 @@ async def open_typesafe_console():
 
 
 @visible
-async def check_typesafe_key():
+async def prompt_typesafe_key():
     """
-    Prove the TypeSafe API key in Chat/.env works by listing the account's
-    models.
+    Pop up a password-masked input dialog so the user can paste their TypeSafe
+    API key without typing it into chat. Verifies the key and saves
+    TYPESAFE_API_KEY to Chat/.env.
     """
-    logger.info("Executing check_typesafe_key...")
+    logger.info("Executing prompt_typesafe_key...")
 
-    key = typesafe_key()
-    if key is None:
-        raise RuntimeError(f"Cannot check the key: {JEV_ENV_PATH} has no TYPESAFE_API_KEY")
+    try:
+        raw_key = await modal_string(
+            f"Create a key at {TYPESAFE_KEYS_URL}, then paste it here:",
+            title="TypeSafe API Key",
+            heading="Enter your TypeSafe API key",
+            submit_label="Save key",
+            submitting_label="Checking...",
+            empty_error="Paste your TypeSafe API key to continue.",
+            input_type="password",
+            autocomplete="off",
+        )
+    except ModalDismissed:
+        return "The user closed the TypeSafe API key dialog without entering a key."
 
+    if raw_key is None:
+        return "The user closed the TypeSafe API key dialog without entering a key."
+    return await _save_and_verify_typesafe_key(raw_key)
+
+
+def _normalize_typesafe_key(raw: str) -> str:
+    value = raw.strip()
+    if value.startswith("export "):
+        value = value[len("export "):].strip()
+    if value.startswith("TYPESAFE_API_KEY="):
+        value = value.split("=", 1)[1].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    if not value:
+        raise ValueError("TypeSafe API key is empty.")
+    return value
+
+
+async def _verify_typesafe_key(key: str) -> list[str]:
     def get() -> tuple[int, bytes]:
         request = urllib.request.Request(TYPESAFE_MODELS_URL, headers={"Authorization": f"Bearer {key}"})
         try:
@@ -344,4 +375,44 @@ async def check_typesafe_key():
     checks = read_json(CHECKS_PATH)
     checks["typesafeKey"] = {"digest": key_digest(key), "checkedAt": now()}
     write_json(CHECKS_PATH, checks)
+    return models
+
+
+async def _save_and_verify_typesafe_key(raw_key: str) -> str:
+    key = _normalize_typesafe_key(raw_key)
+    models = await _verify_typesafe_key(key)
+
+    JEV_ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    JEV_ENV_PATH.touch()
+    set_key(JEV_ENV_PATH, "TYPESAFE_API_KEY", key, quote_mode="never")
+    return (
+        f"Saved TYPESAFE_API_KEY to {JEV_ENV_PATH} and verified it; "
+        f"the account can use {', '.join(models)}."
+    )
+
+
+@visible
+async def save_typesafe_key(api_key: str):
+    """
+    Save a TypeSafe API key (either the bare key or a TYPESAFE_API_KEY=... line)
+    to Chat/.env and verify it against TypeSafe right away.
+    """
+    logger.info("Executing save_typesafe_key...")
+
+    return await _save_and_verify_typesafe_key(api_key)
+
+
+@visible
+async def check_typesafe_key():
+    """
+    Prove the TypeSafe API key in Chat/.env works by listing the account's
+    models.
+    """
+    logger.info("Executing check_typesafe_key...")
+
+    key = typesafe_key()
+    if key is None:
+        raise RuntimeError(f"Cannot check the key: {JEV_ENV_PATH} has no TYPESAFE_API_KEY")
+
+    models = await _verify_typesafe_key(key)
     return f"The TypeSafe key works; the account can use {', '.join(models)}."

@@ -568,7 +568,7 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_cafe_init_confirms_name_via_home_modal_once(self):
         with patch.object(builtins, "public", lambda f: f, create=True), \
              patch.object(builtins, "visible", lambda f: f, create=True):
-            cafe_init = importlib.import_module("dynamic_functions.Chat.Cafe.init")
+            cafe_init = importlib.import_module("dynamic_functions.Greenland.Cafe.Robot.init")
 
         calls = []
 
@@ -578,6 +578,9 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         async def fake_client_command(cmd, *args, **kwargs):
             calls.append(("client_command", cmd))
+
+        async def fake_roster_create(game_name, game_key, scene, **kwargs):
+            calls.append(("roster_create", game_name, game_key, scene, kwargs))
 
         async def fake_bind(game_name, game_key, slot_key, display_name):
             calls.append(("bind", game_name, game_key, slot_key, display_name))
@@ -590,14 +593,17 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
              patch.object(cafe_init.atlantis, "client_command", side_effect=fake_client_command), \
              patch.object(cafe_init, "roster_exists", return_value=False), \
              patch.object(cafe_init, "modal_string", side_effect=fake_modal_string), \
+             patch.object(cafe_init, "roster_create", side_effect=fake_roster_create), \
              patch.object(cafe_init, "bind_caller_to_slot", side_effect=fake_bind), \
              patch.object(cafe_init, "start_owned_stopped_game", side_effect=fake_start):
             await cafe_init.game_init("Cafe", "game-uuid-1")
 
-        self.assertEqual([c[0] for c in calls], ["client_command", "modal_string", "client_command", "bind", "start"])
+        self.assertEqual([c[0] for c in calls], ["client_command", "modal_string", "roster_create", "bind", "start"])
         self.assertEqual(calls[0][1], "/path push $Home")
         self.assertEqual(calls[1][2]["initial_value"], "Chad")
-        self.assertEqual(calls[2][1], "@roster_create cafe")
+        self.assertEqual(calls[2][1:4], ("Cafe", "game-uuid-1", "cafe"))
+        self.assertEqual(calls[2][4]["bot_sid"], "audrey")
+        self.assertIn("Atlantis Cafe", calls[2][4]["role"])
         self.assertEqual(calls[3], ("bind", "Cafe", "game-uuid-1", "Owner", "Sam Jensen"))
 
         # Existing roster: idempotent, does NOT re-prompt modal_string
@@ -606,6 +612,7 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
              patch.object(cafe_init.atlantis, "client_command", side_effect=fake_client_command), \
              patch.object(cafe_init, "roster_exists", return_value=True), \
              patch.object(cafe_init, "modal_string", side_effect=fake_modal_string), \
+             patch.object(cafe_init, "roster_create", side_effect=fake_roster_create), \
              patch.object(cafe_init, "bind_caller_to_slot", side_effect=fake_bind), \
              patch.object(cafe_init, "start_owned_stopped_game", side_effect=fake_start):
             await cafe_init.game_init("Cafe", "game-uuid-1")
@@ -1201,16 +1208,15 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
              patch.object(builtins, "text", lambda *_a, **_kw: (lambda f: f), create=True):
             chat_mod = importlib.import_module("dynamic_functions.Chat.chat")
             utility_mod = importlib.import_module("dynamic_functions.Chat.utility")
-            cafe_init = importlib.import_module("dynamic_functions.Chat.Cafe.init")
-            demo_init = importlib.import_module("dynamic_functions.Chat.Demo.init")
+            turn_mod = importlib.import_module("dynamic_functions.Chat.turn")
 
         # CAFE_DATA_PATH in Robot/main.py must resolve to dynamic_functions/Chat/Cafe/Data
         expected_data_path = Path(__file__).resolve().parents[1] / "dynamic_functions" / "Chat" / "Cafe" / "Data"
         self.assertEqual(cafe_robot.CAFE_DATA_PATH, expected_data_path)
 
         # Cafe hides terminal commands/errors from Audrey; Demo keeps them visible for Taffy
-        self.assertFalse(getattr(cafe_init, "SEES_TERMINAL_COMMANDS", True))
-        self.assertTrue(getattr(demo_init, "SEES_TERMINAL_COMMANDS", True))
+        self.assertFalse(turn_mod._game_sees_terminal_commands("Cafe"))
+        self.assertTrue(turn_mod._game_sees_terminal_commands("Demo"))
 
         raw = [
             {"id": 1, "type": "command", "sid": "brickhouse", "content": "/pwd"},

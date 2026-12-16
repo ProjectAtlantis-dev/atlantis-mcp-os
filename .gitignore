@@ -70,6 +70,10 @@ python-server/dynamic_functions/Media/**/*.py[cod]
 !python-server/dynamic_functions/Demo/**
 python-server/dynamic_functions/Demo/**/__pycache__/
 python-server/dynamic_functions/Demo/**/*.py[cod]
+!python-server/dynamic_functions/Greenland/
+!python-server/dynamic_functions/Greenland/**
+python-server/dynamic_functions/Greenland/**/__pycache__/
+python-server/dynamic_functions/Greenland/**/*.py[cod]
 # Users/<caller>/ holds uploaded media shared by the media apps and is not tracked.
 python-server/dynamic_functions/Users/
 # Secrets. The global .env* rule is undone by the !<App>/** rules above, so
@@ -100,11 +104,15 @@ log/
 python-server/**/*.json
 !python-server/pyrightconfig.json
 python-server/**/*.log
-# Chat/<game name>/Game content is config-as-JSON (location config.json, Scenes/*.json);
-# Bot/<sid>/ holds bot config.json. Must come after the blanket json rule
-# above - last matching rule wins.
-!python-server/dynamic_functions/Chat/*/Game/**/*.json
+# Bot/<sid>/ holds bot config.json; <App>/Robot/ holds zone config.json, Locations/, Scenes/, Roles/.
+# Must come after the blanket json rule above - last matching rule wins.
 !python-server/dynamic_functions/Bot/**/*.json
+!python-server/dynamic_functions/**/Robot/config.json
+!python-server/dynamic_functions/**/Robot/role.tools.json
+!python-server/dynamic_functions/**/Robot/cafe_state.json
+!python-server/dynamic_functions/**/Robot/Locations/**/*.json
+!python-server/dynamic_functions/**/Robot/Scenes/**/*.json
+!python-server/dynamic_functions/**/Robot/Roles/**/*.json
 
 
 python-server/dynamic_functions copy 2/

@@ -14,20 +14,23 @@ and should match 1:1 with the game.
 
 ## Games
 
-Each game is a folder under `Chat/`, named by its game name: `Greenland/`,
-`Setup/`. A game folder holds its own static `Game/` content and live `Data/`.
-Locations and scenes belong to one game; nothing is shared between them. Every
-helper that touches locations, scenes or game records takes the game name
-explicitly, with no default. `/cursor join` carries `game_name` alongside
-`game_key`, and Node passes it to `preflight_callback(game_name)` and
-`chat_callback(game_name)`. The MCP installer starts a player in `Setup` and
-later switches them to `Greenland`.
+Each game's static content lives in its app's `Robot/` folder under
+`dynamic_functions/` — top-level (`Setup/Robot/`, `Demo/Robot/`,
+`Greenland/Robot/`) or nested (`Greenland/Cafe/Robot/`). Live per-game state
+always lives under `Chat/<game_name>/Data/`. Locations and scenes belong to one
+game; nothing is shared between them. Every helper that touches locations,
+scenes or game records takes the game name explicitly, with no default.
+`/cursor join` carries `game_name` alongside `game_key`, and Node passes it to
+`preflight_callback(game_name)` and `chat_callback(game_name)`. The MCP
+installer starts a player in `Setup` and later switches them to `Greenland`.
 
 `game_init()` does the shared wiring (membership, callbacks), then runs the
-game's own `<game_name>/init.py` `game_init(game_name, game_key)`. Greenland's
-asks for a scene, the roster and a camera; Setup's asks nothing — fixed scene,
-the caller takes the `Owner` slot, the camera follows it. Both start the game
-for its owner through `runner.start_owned_stopped_game`.
+game's `<App>/Robot/init.py` `game_init(game_name, game_key)` when present, or
+`zone.zone_game_init(game_name, game_key)` for config-driven zones. Greenland's
+`init.py` asks for a scene, the roster and a camera; Cafe's confirms the
+visitor's name via a Home modal; Setup and Demo ask nothing — fixed scene, the
+caller takes the `Owner` slot, the camera follows it. All start the game for
+its owner through `runner.start_owned_stopped_game`.
 
 ## Game identity
 
@@ -104,20 +107,31 @@ Server log: `python-server/runServer.log`
 
 ## Layout
 
-- `<game_name>/main.py` is the game folder's index; the loader skips a folder
-  without one.
-- `<game_name>/init.py` is the game's setup flow, imported by `game_init()`. It
-  defines no tools.
-- `<game_name>/Game/` holds static content: `Locations/` and `Scenes/`. Tracked
-  in git.
-- `<game_name>/Data/` holds live per-game state, keyed by `game_key`. Not
+- Every game's static content lives in an app's `Robot/` folder under
+  `dynamic_functions/` (top-level like `Setup/Robot/`, `Demo/Robot/`,
+  `Greenland/Robot/`, or nested like `Greenland/Cafe/Robot/`). **No static
+  game content or boilerplate lives in `Chat/`.**
+- Zone apps (`Setup/Robot/`, `Demo/Robot/`, `Greenland/Cafe/Robot/`, or any
+  `<App>/Robot/` with a `config.json`) are discovered via
+  `<App>/Robot/config.json` (`bot`, plus optional `scene`, `paths`, `ownerSlot`,
+  `knowsCallerName`, `seesTerminalCommands`). Optional `role.md`,
+  `role.tools.json`, `Locations/`, and `Scenes/` live in `<App>/Robot/` when
+  needed and default cleanly when absent (single implicit room + Owner/Guide
+  scene + persona-only prompt).
+- Multi-bot or custom-setup games (like `Greenland/Robot/` and
+  `Greenland/Cafe/Robot/`) may include `<App>/Robot/init.py` with
+  `game_init(game_name, game_key)`. Multi-bot games store per-bot roles in
+  `<App>/Robot/Roles/<sid>.md` (and optional `<sid>.tools.json`), scenes in
+  `<App>/Robot/Scenes/`, and locations in `<App>/Robot/Locations/`.
+- `Chat/<game_name>/Data/` holds live per-game state, keyed by `game_key`. Not
   tracked, and must never contain a `main.py`.
 - Bots live in the sibling `Bot/` app, possibly on another machine. Chat
   knows a bot only once it joins via `roster_join_bot`, which caches the full
-  bot config at `<game_name>/Data/games/<game_key>/bots/<sid>.json`.
-- `<game_name>/Data/games/<game_key>/tools/<bot_sid>.json` is that bot's
+  bot config at `Chat/<game_name>/Data/games/<game_key>/bots/<sid>.json`.
+- `Chat/<game_name>/Data/games/<game_key>/tools/<bot_sid>.json` is that bot's
   per-game inventory: a JSON array of tool entries as supplied by the server.
-  It starts empty.
+  It starts empty (or seeded from `role.tools.json` / `Roles/<sid>.tools.json`).
 
-All of these resolve through `common.game_path(game_name, ...)`, which rejects
-a name with no `Chat/<game_name>/Game/` folder.
+All of these resolve through `common.zone_robot_dir(game_name)` and
+`common.game_path(game_name, ...)`, which reject a name with no
+`<...>/<game_name>/Robot/` folder containing `config.json` or `init.py`.

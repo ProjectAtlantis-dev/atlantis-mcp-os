@@ -9,7 +9,7 @@ to the scene slot it fills, not the bot.
 
 A bot's own prompt is its portable persona and may name only itself. What it
 does in a game, and who it knows there, is that game's role file
-(<game_name>/Game/Roles/<sid>.md); the two are joined into the cached prompt.
+(<App>/Robot/role.md or <App>/Robot/Roles/<sid>.md); the two are joined into the cached prompt.
 """
 
 import atlantis
@@ -146,7 +146,7 @@ def require_persona_prompt(bot: BotConfigT) -> None:
         refs = ", ".join(f"{{{{{sid}}}}}" for sid in others)
         raise ValueError(
             f"Bot {bot['sid']!r} persona prompt references {refs}; references to other "
-            f"bots belong in a game's Game/Roles/{bot['sid']}.md"
+            f"bots belong in a game's Robot/Roles/{bot['sid']}.md"
         )
 
 

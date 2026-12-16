@@ -2,10 +2,16 @@
 
 import atlantis
 
-from ..common import silent_command, silently
-from ..roster import STATE_AVAILABLE
-from ..runner import _camera_edit, _warn_unfilled_roster, roster_edit, roster_exists, start_owned_stopped_game
-from ..scene import _scene_pick_dialog
+from dynamic_functions.Chat.common import silent_command, silently
+from dynamic_functions.Chat.roster import STATE_AVAILABLE
+from dynamic_functions.Chat.runner import (
+    _camera_edit,
+    _warn_unfilled_roster,
+    roster_edit,
+    roster_exists,
+    start_owned_stopped_game,
+)
+from dynamic_functions.Chat.scene import _scene_pick_dialog
 
 
 async def game_init(game_name: str, game_key: str) -> None:

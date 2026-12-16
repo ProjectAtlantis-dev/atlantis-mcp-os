@@ -5,7 +5,10 @@ import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .bot import BotConfigT, avatar_thumbnail_data, bot_avatar_data, bot_image_file, cache_bot, load_bot, require_persona_prompt, validate_bot_config
+from .bot import (
+    _BOT_SID_RE, BotConfigT, avatar_thumbnail_data, bot_avatar_data, bot_image_file,
+    cache_bot, load_bot, require_persona_prompt, validate_bot_config,
+)
 from .bot_tool import _initialize_bot_tool_files
 from .common import _read_json, _write_json, silent_command, silently
 from .game import (
@@ -13,7 +16,10 @@ from .game import (
 )
 from .location import _connects_to, _leaf_location_keys, _require_leaf, load_location
 from dynamic_functions.Home.modal import modal_string
-from .scene import _load_scene, _scene_name, _scene_names, scene_bot_role, scene_slot_default_location
+from .scene import (
+    _load_scene, _scene_name, _scene_names, scene_bot_role, scene_slot_default_location,
+    validate_role_text,
+)
 
 
 # A slot nobody has taken is a role that is open, not a thing that is broken:
@@ -78,25 +84,61 @@ def _scene_slot_state_key(scene: str, index: int, slot: Dict[str, Any]) -> str:
     return raw
 
 
-def _scene_roster_rows(game_name: str, scene: str) -> List[Dict[str, Any]]:
-    """Convert a static scene into initial per-game roster rows."""
+def _scene_roster_rows(
+    game_name: str,
+    scene: str,
+    *,
+    bot_sid: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Convert a static scene into initial per-game roster rows.
+
+    When `bot_sid` is supplied (from a zone Robot's config.json), the scene
+    must declare exactly one AI slot without a hardcoded bot_sid, and that
+    slot receives `bot_sid`.
+    """
+    supplied_bot: Optional[str] = None
+    if bot_sid is not None:
+        supplied_bot = str(bot_sid).strip()
+        if not supplied_bot or not _BOT_SID_RE.fullmatch(supplied_bot):
+            raise ValueError(f"Invalid bot_sid: {bot_sid!r}")
+
+    slots = _load_scene(game_name, scene)
+    ai_slots = [
+        index for index, slot in enumerate(slots)
+        if isinstance(slot, dict) and _scene_slot_state_key(scene, index, slot) == KEY_AI
+    ]
+    if supplied_bot is not None and len(ai_slots) != 1:
+        raise ValueError(
+            f"Scene {scene!r} must have exactly one AI slot when bot_sid is supplied, found {len(ai_slots)}"
+        )
+
     rows: List[Dict[str, Any]] = []
-    for index, slot in enumerate(_load_scene(game_name, scene)):
+    for index, slot in enumerate(slots):
         if not isinstance(slot, dict):
             raise ValueError(f"Scene {scene!r} row {index} must be an object")
 
         key = str(slot.get("key", "")).strip()
-        bot_sid = str(slot.get("bot_sid", "")).strip()
         if not key:
             raise ValueError(f"Scene {scene!r} row {index} is missing key")
-        if not bot_sid:
-            raise ValueError(f"Scene {scene!r} row {index} is missing bot_sid")
+
+        state_key = _scene_slot_state_key(scene, index, slot)
+        slot_bot_sid = str(slot.get("bot_sid", "")).strip()
+        if supplied_bot is not None and state_key == KEY_AI:
+            if slot_bot_sid:
+                raise ValueError(
+                    f"Scene {scene!r} AI slot {key!r} must not hardcode bot_sid when supplied by Robot config"
+                )
+            resolved_bot_sid = supplied_bot
+        else:
+            if not slot_bot_sid:
+                raise ValueError(f"Scene {scene!r} row {index} is missing bot_sid")
+            resolved_bot_sid = slot_bot_sid
 
         scene_slot_default_location(game_name, scene, key)
         rows.append({
             "key": key,
-            "bot_sid": bot_sid,
-            "ai": AI_BY_STATE_KEY[_scene_slot_state_key(scene, index, slot)],
+            "bot_sid": resolved_bot_sid,
+            "ai": AI_BY_STATE_KEY[state_key],
             "displayName": None,
             "location": None,
             "spawned_at": None,
@@ -404,18 +446,35 @@ async def roster_set_slot(
 
 
 @public
-async def roster_create(game_name: str, game_key: str, scene: str) -> List[Dict[str, Any]]:
+async def roster_create(
+    game_name: str,
+    game_key: str,
+    scene: str,
+    bot_sid: Optional[str] = None,
+    role: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Create <game_name>/Data/games/<game_key>/roster.json from a static scene file."""
     await silently(atlantis.client_log(f"roster_create game_key: {game_key!r} scene: {scene!r}"))
     data_dir = require_membership(game_name, game_key)
     scene_name = _scene_name(scene)
-    rows = _scene_roster_rows(game_name, scene)
+    rows = _scene_roster_rows(game_name, scene, bot_sid=bot_sid)
+    role_text: Optional[str] = None
+    if role is not None:
+        if role == "":
+            role_text = ""
+        else:
+            cast_sids = {str(row.get("bot_sid") or "").strip() for row in rows if row.get("bot_sid")}
+            role_text = validate_role_text(role, cast_sids, f"Game {game_name!r} roster role")
     _apply_scene_human_defaults(rows)
     _number_duplicate_display_names(rows)
     _write_json(os.path.join(data_dir, "roster.json"), rows)
     _initialize_bot_tool_files(game_name, game_key, rows)
     meta = _read_json(os.path.join(data_dir, "game.json")) or {}
     meta["roster_scene"] = scene_name
+    if role_text is not None:
+        meta["roster_role"] = role_text
+    else:
+        meta.pop("roster_role", None)
     meta["roster_created_at"] = datetime.now().isoformat(timespec="seconds")
     meta.pop("roster", None)
     _write_json(os.path.join(data_dir, "game.json"), meta)
@@ -447,11 +506,20 @@ async def roster_join_bot(game_name: str, game_key: str, slot_key: str, bot: Bot
     if target.get("location"):
         raise RuntimeError(f"Roster slot {slot_key!r} is already in the world")
 
-    scene = _game_roster_scene(_game_read(game_name, game_key))
+    meta = _game_read(game_name, game_key)
+    scene = _game_roster_scene(meta)
     if not scene:
         raise RuntimeError(f"Game {game_key!r} has no roster scene")
     location = scene_slot_default_location(game_name, scene, slot_key)
-    bot["prompt"] = f"{bot['prompt']}\n\n{scene_bot_role(game_name, scene, bot['sid'])}"
+    if "roster_role" in meta:
+        roster_role = meta["roster_role"]
+        if roster_role:
+            cast_sids = {str(row.get("bot_sid") or "").strip() for row in rows if row.get("bot_sid")}
+            role_text = validate_role_text(roster_role, cast_sids, f"Game {game_name!r} roster role")
+            bot["prompt"] = f"{bot['prompt']}\n\n{role_text}"
+    else:
+        role_text = scene_bot_role(game_name, scene, bot["sid"])
+        bot["prompt"] = f"{bot['prompt']}\n\n{role_text}"
 
     cache_bot(game_name, game_key, bot)
     target["bot_sid"] = bot["sid"]

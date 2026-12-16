@@ -23,40 +23,107 @@ import dynamic_functions.Media.Robot.main as media_robot
 import dynamic_functions.Media.Robot.Tools.setup as media_setup
 import dynamic_functions.Setup.main as setup_main
 import dynamic_functions.Setup.Robot.main as setup_robot
+import dynamic_functions.Setup.Robot.Tools.setup as setup_tools
 
 
 class SetupOnboardingTests(unittest.TestCase):
-    def test_base_steps_only_check_remote(self):
-        steps = asyncio.run(setup_main.check_steps())
-        names = [s["name"] for s in steps]
-        self.assertEqual(names, ["connect the remote"])
-        self.assertTrue(all(s["done"] for s in steps))
-
-    def test_status_in_progress_shows_media_without_terrain(self):
-        client_cmd = mock.AsyncMock(return_value="Media has 5 steps:\n1. [NEXT] set up image descriptions.")
+    def test_base_steps_check_remote_and_dialog_ux(self):
         with (
-            mock.patch.object(setup_robot, "media_done", new=mock.AsyncMock(return_value=False)),
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
+            mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
+        ):
+            steps = asyncio.run(setup_main.check_steps())
+        names = [s["name"] for s in steps]
+        self.assertEqual(names, ["connect the remote", "test dialog UX"])
+        self.assertTrue(steps[0]["done"])
+        self.assertFalse(steps[1]["done"])
+        self.assertIn("test_dialog_ux", steps[1]["fix"])
+        self.assertIn("Can you see this?", steps[1]["fix"])
+
+    def test_status_in_progress_shows_dialog_step_before_packages(self):
+        client_cmd = mock.AsyncMock()
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
+            mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
             mock.patch.object(setup_robot.atlantis, "client_command", new=client_cmd),
         ):
             status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
             folders = asyncio.run(setup_robot.tool_folders())
 
-        self.assertIn("## Media", status)
+        self.assertIn("[NEXT] test dialog UX", status)
+        self.assertIn("Packages queued after housekeeping: Media.", status)
+        self.assertIn("Finish housekeeping before starting package setup.", status)
+        self.assertNotIn("## Media", status)
         self.assertNotIn("Terrain", status)
         self.assertNotIn("terrain", status)
-        self.assertIn("Finish the base server and Media completely", status)
         self.assertEqual(folders, ["$Media/Robot/Tools"])
-        client_cmd.assert_awaited_once_with(
-            "@$Media/Robot/get_status",
-            {"command_prefix": "", "current_folder": "/alice/myServer/Setup"},
-        )
+        client_cmd.assert_not_awaited()
 
-    def test_status_after_media_done_finishes_without_terrain(self):
-        client_cmd = mock.AsyncMock(return_value="Media is set up.")
+    def test_status_in_progress_walks_active_package_after_housekeeping(self):
+        async def fake_cmd(command, data=None):
+            if command == "@$Media/Robot/is_done":
+                return False
+            if command == "@$Media/Robot/get_status":
+                return "Media has 5 steps:\n1. [NEXT] set up image descriptions."
+            raise AssertionError(f"Unexpected command: {command}")
+
         with (
-            mock.patch.object(setup_robot, "media_done", new=mock.AsyncMock(return_value=True)),
-            mock.patch.object(setup_robot.atlantis, "client_command", new=client_cmd),
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
+            mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
+            mock.patch.object(setup_robot.atlantis, "client_command", side_effect=fake_cmd),
         ):
+            setup_main.record_dialog_check()
+            status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
+
+        self.assertIn("Housekeeping steps are done.", status)
+        self.assertIn("1. [NEXT] Media", status)
+        self.assertIn("## Media", status)
+        self.assertIn("Finish Media before moving on.", status)
+
+    def test_status_walks_multiple_configured_packages_in_order(self):
+        async def fake_cmd(command, data=None):
+            if command == "@$Media/Robot/is_done":
+                return True
+            if command == "@$Voice/Robot/is_done":
+                return False
+            if command == "@$Voice/Robot/get_status":
+                return "Voice has 2 steps:\n1. [NEXT] install whisper."
+            raise AssertionError(f"Unexpected command: {command}")
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
+            mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
+            mock.patch.object(setup_robot, "setup_packages", return_value=["Media", "Voice"]),
+            mock.patch.object(setup_robot.atlantis, "client_command", side_effect=fake_cmd),
+        ):
+            setup_main.record_dialog_check()
+            status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
+
+        self.assertIn("1. [done] Media", status)
+        self.assertIn("2. [NEXT] Voice", status)
+        self.assertIn("## Voice", status)
+        self.assertNotIn("## Media", status)
+        self.assertIn("Finish Voice before moving on.", status)
+
+    def test_status_after_all_packages_done_finishes_cleanly(self):
+        async def fake_cmd(command, data=None):
+            if command == "@$Media/Robot/is_done":
+                return True
+            if command == "@$Media/Robot/get_status":
+                return "Media is set up."
+            raise AssertionError(f"Unexpected command: {command}")
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
+            mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
+            mock.patch.object(setup_robot.atlantis, "client_command", side_effect=fake_cmd),
+        ):
+            setup_main.record_dialog_check()
             status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
             folders = asyncio.run(setup_robot.tool_folders())
 
@@ -66,6 +133,44 @@ class SetupOnboardingTests(unittest.TestCase):
         self.assertNotIn("terrain", status)
         self.assertNotIn("[NEXT]", status)
         self.assertEqual(folders, ["$Media/Robot/Tools"])
+
+    def test_dialog_ux_yes_records_check_per_game(self):
+        modal_mock = mock.AsyncMock(return_value=True)
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
+            mock.patch.object(setup_tools, "modal_confirm", new=modal_mock),
+        ):
+            with mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="game-a"):
+                result = asyncio.run(setup_tools.test_dialog_ux())
+                steps_a = asyncio.run(setup_main.check_steps())
+            with mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="game-b"):
+                steps_b = asyncio.run(setup_main.check_steps())
+
+        modal_mock.assert_awaited_once_with(
+            "Can you see this?",
+            title="Dialog Check",
+            heading="Dialog Check",
+            ok_label="Yes",
+            cancel_label="No",
+        )
+        self.assertIn("Yes", result)
+        self.assertTrue(steps_a[1]["done"])
+        self.assertFalse(steps_b[1]["done"])
+
+    def test_dialog_ux_no_or_dismiss_keeps_step_incomplete(self):
+        for exc in (setup_tools.ModalGoBack("No"), setup_tools.ModalDismissed("Closed")):
+            with (
+                tempfile.TemporaryDirectory() as tmpdir,
+                mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
+                mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="game-a"),
+                mock.patch.object(setup_tools, "modal_confirm", new=mock.AsyncMock(side_effect=exc)),
+            ):
+                result = asyncio.run(setup_tools.test_dialog_ux())
+                steps = asyncio.run(setup_main.check_steps())
+
+            self.assertIn("not verified", result)
+            self.assertFalse(steps[1]["done"])
 
     def test_setup_tools_folder_has_no_terrain_installer(self):
         install_file = PYTHON_SERVER / "dynamic_functions" / "Setup" / "Robot" / "Tools" / "install.py"

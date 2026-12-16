@@ -1,5 +1,5 @@
 {
-  "description": "Astrid walks a new owner through installing a remote",
+  "description": "Walks a new owner through installing a remote",
   "slots": [
     {
       "key": "Owner",
@@ -8,8 +8,7 @@
       "defaultLocation": "Setup"
     },
     {
-      "key": "Astrid",
-      "bot_sid": "astrid",
+      "key": "Guide",
       "state": "ai",
       "defaultLocation": "Setup"
     }

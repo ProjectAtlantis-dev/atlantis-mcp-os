@@ -1,13 +1,14 @@
 """Scene tools
 
 A scene is a named roster of slots with a short description. Its identity is
-the filename: <game_name>/Game/Scenes/<name>.json, the same way a bot's identity is its
+the filename: <App>/Robot/Scenes/<name>.json, the same way a bot's identity is its
 folder name. Each slot declares its defaultLocation — where whoever fills the
 slot enters the world.
 
-Every AI slot's bot needs a role in <game_name>/Game/Roles/<sid>.md: its job
-in this game and the people it knows here. A role may name any bot in the
-scene's cast, and nobody else.
+Every AI slot's bot needs a role in <App>/Robot/role.md (zone apps) or
+<App>/Robot/Roles/<sid>.md (multi-bot games): its job in this game and the
+people it knows here. A role may name any bot in the scene's cast, and nobody
+else.
 """
 
 import atlantis
@@ -17,7 +18,7 @@ import re
 from typing import Any, Dict, List, Optional, cast
 
 from .bot import prompt_bot_refs
-from .common import game_path, _read_json, _require_str
+from .common import game_path, is_zone_app, _read_json, _require_str, zone_robot_dir
 from .location import _require_leaf, load_location
 from dynamic_functions.Home.modal import modal_menu
 
@@ -25,11 +26,51 @@ logger = logging.getLogger("dynamic_function")
 
 
 def _scenes_dir(game_name: str) -> str:
-    return game_path(game_name, "Game", "Scenes")
+    from .runner import _game_init_script, _has_game_init_script
+
+    if _has_game_init_script(game_name):
+        scenes_dir = getattr(_game_init_script(game_name), "SCENES_DIR", None)
+        if scenes_dir is not None:
+            if not os.path.isdir(scenes_dir):
+                raise FileNotFoundError(f"Game {game_name!r} SCENES_DIR does not exist: {scenes_dir}")
+            return str(scenes_dir)
+    return os.path.join(zone_robot_dir(game_name), "Scenes")
+
+
+def _uses_implicit_zone_scene(game_name: str) -> bool:
+    """True for a zone app that has no explicit Robot/Scenes/ directory."""
+    return is_zone_app(game_name) and not os.path.isdir(_scenes_dir(game_name))
+
+
+def _implicit_zone_scene_config(game_name: str) -> tuple[str, Dict[str, Any]]:
+    from .zone import read_zone_app_config
+
+    config = read_zone_app_config(game_name)
+    scene_name = _scene_name(config["scene"])
+    logger.warning(
+        f"Zone {game_name!r} has no Scenes directory ({_scenes_dir(game_name)}); "
+        f"using implicit scene {scene_name!r}"
+    )
+    return scene_name, {
+        "description": "",
+        "slots": [
+            {
+                "key": config["ownerSlot"],
+                "bot_sid": "chad",
+                "state": "human",
+                "defaultLocation": game_name,
+            },
+            {
+                "key": "Guide",
+                "state": "ai",
+                "defaultLocation": game_name,
+            },
+        ],
+    }
 
 
 def _scene_name(scene: str) -> str:
-    """Normalize a scene name or filename to a safe Game/Scenes key."""
+    """Normalize a scene name or filename to a safe Robot/Scenes key."""
     name = str(scene or "").strip()
     if name.endswith(".json"):
         name = name[: -len(".json")]
@@ -44,6 +85,11 @@ def _scene_path(game_name: str, scene: str) -> str:
 
 def _load_scene_config(game_name: str, scene: str) -> Dict[str, Any]:
     """Load a scene config, accepting old bare-slot arrays for compatibility."""
+    if _uses_implicit_zone_scene(game_name):
+        default_name, implicit = _implicit_zone_scene_config(game_name)
+        if _scene_name(scene) != default_name:
+            raise ValueError(f"Unknown scene: {scene!r}")
+        return implicit
     raw = _read_json(_scene_path(game_name, scene))
     if raw is None:
         raise ValueError(f"Unknown scene: {scene!r}")
@@ -65,27 +111,34 @@ def _load_scene(game_name: str, scene: str) -> List[Dict[str, str]]:
     return cast(List[Dict[str, str]], _load_scene_config(game_name, scene)["slots"])
 
 
+def validate_role_text(role: str, cast_sids: set[str], label: str) -> str:
+    """Validate a non-empty role prompt and ensure every {{sid}} ref is in cast_sids."""
+    text = str(role or "").strip()
+    if not text:
+        raise ValueError(f"{label} is empty")
+    strangers = sorted(prompt_bot_refs(text) - cast_sids)
+    if strangers:
+        refs = ", ".join(f"{{{{{sid}}}}}" for sid in strangers)
+        raise ValueError(f"{label} references {refs}, which is not in the cast")
+    return text
+
+
 def scene_bot_role(game_name: str, scene: str, bot_sid: str) -> str:
     """Return the role this game gives a bot, checked against the scene's cast."""
     slots = _load_scene(game_name, scene)
     cast_sids = {_require_str(slot, "bot_sid", f"Scene {scene!r} slot") for slot in slots}
     if bot_sid not in cast_sids:
         raise ValueError(f"Bot {bot_sid!r} is not in scene {scene!r}")
-    path = game_path(game_name, "Game", "Roles", f"{bot_sid}.md")
+    path = os.path.join(zone_robot_dir(game_name), "Roles", f"{bot_sid}.md")
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Game {game_name!r} has no role for bot {bot_sid!r}: {path}")
     with open(path, "r", encoding="utf-8") as f:
         role = f.read().strip()
-    if not role:
-        raise ValueError(f"Role for bot {bot_sid!r} in game {game_name!r} is empty: {path}")
-    strangers = sorted(prompt_bot_refs(role) - cast_sids)
-    if strangers:
-        refs = ", ".join(f"{{{{{sid}}}}}" for sid in strangers)
-        raise ValueError(
-            f"Role for bot {bot_sid!r} in game {game_name!r} references {refs}, "
-            f"which scene {scene!r} does not cast"
-        )
-    return role
+    return validate_role_text(
+        role,
+        cast_sids,
+        f"Role for bot {bot_sid!r} in game {game_name!r} ({path})",
+    )
 
 
 def scene_check_roles(game_name: str, scene: str) -> None:
@@ -107,7 +160,10 @@ def scene_slot_default_location(game_name: str, scene: str, slot_key: str) -> st
 
 
 def _scene_names(game_name: str) -> List[str]:
-    """List scene names — the filenames under Game/Scenes/, minus .json."""
+    """List scene names — the filenames under Robot/Scenes/, minus .json."""
+    if _uses_implicit_zone_scene(game_name):
+        default_name, _ = _implicit_zone_scene_config(game_name)
+        return [default_name]
     scenes_dir = _scenes_dir(game_name)
     names = []
     for entry in os.listdir(scenes_dir):

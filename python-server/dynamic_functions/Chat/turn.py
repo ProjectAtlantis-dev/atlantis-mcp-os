@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Callable, List, Dict, Any, Optional, Tuple, cast
 
 from .bot import load_bot, render_bot_prompt
-from .common import _read_json, _write_json, silent_command, silently
-from .runner import _game_init_script
+from .common import _read_json, _write_json, is_zone_app, silent_command, silently
+from .runner import _game_init_script, _has_game_init_script
+from .zone import read_zone_app_config, zone_robot_term
 from .tool import (
     logger,
     AtlantisSearchToolT, OpenAITool, ToolLookupInfo,
@@ -128,24 +129,30 @@ _VISITORS_FILENAME = "visitors.json"
 
 
 def _game_robot(game_name: str) -> Optional[str]:
-    """The game's Robot folder term, or None when the game is not a zone"""
-    robot = getattr(_game_init_script(game_name), "ROBOT", None)
-    if robot is None:
-        return None
-    if not isinstance(robot, str) or robot[:1] not in ('%', '$', '~'):
-        raise ValueError(f"Game {game_name!r} ROBOT must be an anchored folder term, got {robot!r}")
-    return robot
+    """The game's Robot folder term, or None when the game is not a zone."""
+    if is_zone_app(game_name):
+        return zone_robot_term(game_name)
+    if _has_game_init_script(game_name):
+        robot = getattr(_game_init_script(game_name), "ROBOT", None)
+        if robot is None:
+            return None
+        if not isinstance(robot, str) or robot[:1] not in ('%', '$', '~'):
+            raise ValueError(f"Game {game_name!r} ROBOT must be an anchored folder term, got {robot!r}")
+        return robot
+    return None
 
 
 def _game_knows_caller_name(game_name: str) -> bool:
     """Whether a zone's bots automatically know the caller's Atlantis username.
 
     Defaults to True for admin/onboarding zones (Demo, Setup); in-world RP zones
-    (Cafe) set KNOWS_CALLER_NAME = False so bots use remember_visitor instead
-    and never receive raw account handles.
+    (Cafe) set knowsCallerName = false in Robot/config.json so bots use
+    remember_visitor instead and never receive raw account handles.
     """
     if _game_robot(game_name) is None:
         return False
+    if is_zone_app(game_name):
+        return bool(read_zone_app_config(game_name)["knowsCallerName"])
     return bool(getattr(_game_init_script(game_name), "KNOWS_CALLER_NAME", True))
 
 
@@ -153,10 +160,14 @@ def _game_sees_terminal_commands(game_name: str) -> bool:
     """Whether a game's bots see commands and command errors typed in the user's terminal.
 
     Defaults to True (needed for onboarding/demo guides like Taffy in Demo);
-    in-world RP zones like Cafe set SEES_TERMINAL_COMMANDS = False so bots
-    only see spoken chat and scene descriptions.
+    in-world RP zones like Cafe set seesTerminalCommands = false in
+    Robot/config.json so bots only see spoken chat and scene descriptions.
     """
-    return bool(getattr(_game_init_script(game_name), "SEES_TERMINAL_COMMANDS", True))
+    if is_zone_app(game_name):
+        return bool(read_zone_app_config(game_name)["seesTerminalCommands"])
+    if _has_game_init_script(game_name):
+        return bool(getattr(_game_init_script(game_name), "SEES_TERMINAL_COMMANDS", True))
+    return True
 
 
 async def _ls(folder_term: str) -> List[Dict[str, Any]]:

@@ -69,6 +69,7 @@ async def check_steps() -> list[dict]:
     return steps
 
 
+@visible
 async def is_done() -> bool:
     """Whether every Media setup step is complete."""
     return all(step["done"] for step in await check_steps())

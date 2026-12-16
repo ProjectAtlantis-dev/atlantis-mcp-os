@@ -48,7 +48,8 @@ from .roster import (
     _roster_row_label,
     _roster_row_state,
 )
-from .common import MISSING_IMAGE_URI, game_path, silent_command, silently
+from . import common as _common
+from .common import MISSING_IMAGE_URI, game_path, silent_command, silently, zone_robot_dir
 
 
 async def _warn_unfilled_roster() -> None:
@@ -955,17 +956,25 @@ async def start_owned_stopped_game(game_name: str, game_key: str) -> None:
         await game_start(game_name, game_key)
 
 
+def _has_game_init_script(game_name: str) -> bool:
+    """Whether <App>/Robot/init.py exists for this game."""
+    return os.path.isfile(os.path.join(zone_robot_dir(game_name), "init.py"))
+
+
 def _game_init_script(game_name: str) -> ModuleType:
-    """Import <game_name>/init.py, the game's own setup flow."""
-    script = game_path(game_name, "init.py")
+    """Import <App>/Robot/init.py, the game's custom setup flow."""
+    robot_dir = zone_robot_dir(game_name)
+    script = os.path.join(robot_dir, "init.py")
     if not os.path.isfile(script):
         raise FileNotFoundError(f"Game {game_name!r} has no init script: {script}")
-    return importlib.import_module(f"{__package__}.{game_name}.init")
+    rel = os.path.relpath(robot_dir, _common.DYNAMIC_FUNCTIONS_HOME)
+    parts = rel.split(os.sep)
+    return importlib.import_module("dynamic_functions." + ".".join(parts) + ".init")
 
 
 @public
 async def game_init(game_name: str, game_key: str):
-    """Idempotent game setup: shared wiring here, then the game's own init script."""
+    """Idempotent game setup: shared wiring here, then the game's own init flow."""
 
     await silently(atlantis.client_log("*** GAME INIT ***"))
 
@@ -983,4 +992,8 @@ async def game_init(game_name: str, game_key: str):
 
     await silently(atlantis.client_log(f"chat callback: toolPath={chat_row['toolPath']!r} filename={chat_row['filename']!r}"))
 
-    await _game_init_script(game_name).game_init(game_name, game_key)
+    if _has_game_init_script(game_name):
+        await _game_init_script(game_name).game_init(game_name, game_key)
+    else:
+        from .zone import zone_game_init
+        await zone_game_init(game_name, game_key)

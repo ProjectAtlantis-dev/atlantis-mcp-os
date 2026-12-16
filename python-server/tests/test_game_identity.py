@@ -31,7 +31,9 @@ class GameIdentityTests(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         for name in [GAME, OTHER_GAME]:
-            (Path(temp.name) / name / 'Game').mkdir(parents=True)
+            game_root = Path(temp.name) / name
+            (game_root / 'Game').mkdir(parents=True)
+            (game_root / 'init.py').write_text('', encoding='utf-8')
         root_patch = patch.object(common, 'CHAT_HOME', temp.name)
         root_patch.start()
         self.addCleanup(root_patch.stop)

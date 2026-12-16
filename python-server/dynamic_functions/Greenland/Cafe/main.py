@@ -1,10 +1,8 @@
 import atlantis
-import logging
-
-logger = logging.getLogger("dynamic_function")
 
 
-@visible
+@index
+@public
 async def index():
     """Cafe — Audrey's hangout in the Atlantis Cafe"""
-    pass
+    return "Welcome to the Atlantis Cafe in Nuuk!"

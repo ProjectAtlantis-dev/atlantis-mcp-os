@@ -7,7 +7,7 @@ import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional, TypedDict
 
-from .common import _image_data_uri, game_path, _require_str
+from .common import _image_data_uri, game_path, is_zone_app, _require_str, zone_robot_dir
 from dynamic_functions.Home.modal import modal_menu
 
 logger = logging.getLogger("dynamic_function")
@@ -35,7 +35,32 @@ class LocationConfigT(TypedDict):
 # =========================================================================
 
 def _locations_dir(game_name: str) -> str:
-    return game_path(game_name, "Game", "Locations")
+    from .runner import _game_init_script, _has_game_init_script
+
+    if _has_game_init_script(game_name):
+        locations_dir = getattr(_game_init_script(game_name), "LOCATIONS_DIR", None)
+        if locations_dir is not None:
+            if not os.path.isdir(locations_dir):
+                raise FileNotFoundError(f"Game {game_name!r} LOCATIONS_DIR does not exist: {locations_dir}")
+            return str(locations_dir)
+    return os.path.join(zone_robot_dir(game_name), "Locations")
+
+
+def _uses_implicit_zone_location(game_name: str) -> bool:
+    """True for a zone app that has no explicit Robot/Locations/ directory."""
+    return is_zone_app(game_name) and not os.path.isdir(_locations_dir(game_name))
+
+
+def _implicit_zone_location(game_name: str) -> Dict[str, Any]:
+    return {
+        "displayName": game_name,
+        "parent": None,
+        "connects_to": [],
+        "description": "",
+        "default": True,
+        "defaultCameraAlign": "",
+        "image": None,
+    }
 
 
 # =========================================================================
@@ -48,6 +73,8 @@ def _location_dir(game_name: str, name: str) -> str:
 
 def _load_location(game_name: str, name: str) -> Optional[Dict[str, Any]]:
     """Load a location by name (folder name is the identifier)"""
+    if _uses_implicit_zone_location(game_name):
+        return _implicit_zone_location(game_name) if name == game_name else None
     path = os.path.join(_location_dir(game_name, name), "config.json")
     if not os.path.exists(path):
         return None
@@ -118,6 +145,8 @@ def _require_leaf(game_name: str, location_name: str) -> None:
 
 def _location_keys(game_name: str) -> List[str]:
     """Folder names of all locations."""
+    if _uses_implicit_zone_location(game_name):
+        return [game_name]
     loc_dir = _locations_dir(game_name)
     if not os.path.isdir(loc_dir):
         return []
@@ -212,6 +241,17 @@ def location_image_path(game_name: str, name: str) -> str:
 
 def _location_rows(game_name: str) -> List[Dict[str, Any]]:
     """Pure data: list locations. No client side effects."""
+    if _uses_implicit_zone_location(game_name):
+        return [{
+            "name": game_name,
+            "displayName": game_name,
+            "image": _image_data_uri(""),
+            "description": "",
+            "parent": "",
+            "connects_to": "",
+            "updated": "",
+            "is_leaf": True,
+        }]
     locations_dir = _locations_dir(game_name)
     if not os.path.isdir(locations_dir):
         return []

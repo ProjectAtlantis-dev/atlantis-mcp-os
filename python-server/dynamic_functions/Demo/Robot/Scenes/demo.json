@@ -1,5 +1,5 @@
 {
-  "description": "Taffy hangs out with the owner in the demo app",
+  "description": "Shows a new owner around the demo app",
   "slots": [
     {
       "key": "Owner",
@@ -8,8 +8,7 @@
       "defaultLocation": "Demo"
     },
     {
-      "key": "Taffy",
-      "bot_sid": "taffy",
+      "key": "Guide",
       "state": "ai",
       "defaultLocation": "Demo"
     }

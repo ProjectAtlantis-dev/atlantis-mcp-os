@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Awaitable, Dict
+from typing import Any, Awaitable, Dict, Optional
 
 
 logger = logging.getLogger("dynamic_function")
@@ -42,11 +42,16 @@ async def silent_command(command: str, data: Any = None) -> Any:
 # Paths & JSON I/O
 # ---------------------------------------------------------------------------
 
-# Each game is a folder beside these scripts: Chat/<game_name>/ holds that
-# game's static Game/ content and its live Data/.
+# Each game's static content lives in an app's Robot folder under
+# dynamic_functions/ (top-level like Setup/Robot or nested like
+# Greenland/Cafe/Robot), identified by Robot/config.json (zone app) or
+# Robot/init.py (custom/multi-bot game).
+# Per-game runtime state always lives under Chat/<game_name>/Data/.
 CHAT_HOME = os.path.abspath(os.path.dirname(__file__))
+DYNAMIC_FUNCTIONS_HOME = os.path.abspath(os.path.join(CHAT_HOME, os.pardir))
 
 _GAME_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
+_SKIP_SCAN_DIRS = {"Chat", "Bot", "Users", "__pycache__", "Data", "Tools", "Locations", "Scenes", "Roles"}
 
 
 def home_path(*parts: str) -> str:
@@ -54,14 +59,66 @@ def home_path(*parts: str) -> str:
     return os.path.join(CHAT_HOME, *parts)
 
 
-def game_path(game_name: str, *parts: str) -> str:
-    """Resolve a path under one game's folder, Chat/<game_name>/."""
+def _is_robot_game_dir(robot_dir: str) -> bool:
+    return (
+        os.path.isfile(os.path.join(robot_dir, "config.json"))
+        or os.path.isfile(os.path.join(robot_dir, "init.py"))
+    )
+
+
+def _find_robot_dir(game_name: str) -> Optional[str]:
+    """Locate the unique <...>/<game_name>/Robot directory defining this game."""
     if not isinstance(game_name, str) or not _GAME_NAME_RE.fullmatch(game_name):
         raise ValueError(f"Invalid game name: {game_name!r}")
-    root = home_path(game_name)
-    if not os.path.isdir(os.path.join(root, "Game")):
+
+    matches: list[str] = []
+    for root, dirs, _files in os.walk(DYNAMIC_FUNCTIONS_HOME):
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not d.startswith(".") and d not in _SKIP_SCAN_DIRS
+        ]
+        if game_name in dirs:
+            candidate = os.path.join(root, game_name, "Robot")
+            if _is_robot_game_dir(candidate):
+                matches.append(candidate)
+
+    if len(matches) > 1:
+        raise ValueError(
+            f"Ambiguous game {game_name!r}: found multiple Robot folders: {', '.join(matches)}"
+        )
+    return matches[0] if matches else None
+
+
+def zone_robot_dir(game_name: str) -> str:
+    """Resolve a game's Robot folder under dynamic_functions/ (top-level or nested)."""
+    found = _find_robot_dir(game_name)
+    if found is not None:
+        return found
+    return os.path.join(DYNAMIC_FUNCTIONS_HOME, game_name, "Robot")
+
+
+def is_zone_app(game_name: str) -> bool:
+    """Whether <game_name> is a zone app defined by <...>/<game_name>/Robot/config.json."""
+    if not isinstance(game_name, str) or not _GAME_NAME_RE.fullmatch(game_name):
+        return False
+    found = _find_robot_dir(game_name)
+    return found is not None and os.path.isfile(os.path.join(found, "config.json"))
+
+
+def has_robot_game(game_name: str) -> bool:
+    """Whether <game_name> has a Robot folder defining a game (config.json or init.py)."""
+    if not isinstance(game_name, str) or not _GAME_NAME_RE.fullmatch(game_name):
+        return False
+    return _find_robot_dir(game_name) is not None
+
+
+def game_path(game_name: str, *parts: str) -> str:
+    """Resolve a path under one game's runtime folder, Chat/<game_name>/."""
+    if not isinstance(game_name, str) or not _GAME_NAME_RE.fullmatch(game_name):
+        raise ValueError(f"Invalid game name: {game_name!r}")
+    if not has_robot_game(game_name):
         raise ValueError(f"Unknown game: {game_name!r}")
-    return os.path.join(root, *parts)
+    return os.path.join(home_path(game_name), *parts)
 
 
 def _read_json(path: str, default=None):

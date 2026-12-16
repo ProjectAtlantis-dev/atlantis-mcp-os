@@ -1,10 +1,8 @@
 import atlantis
-import logging
-
-logger = logging.getLogger("dynamic_function")
 
 
-@visible
+@index
+@public
 async def index():
     """Greenland — the Atlantis facility game"""
-    pass
+    return "Welcome to Project Atlantis in Greenland!"

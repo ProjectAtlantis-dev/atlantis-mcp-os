@@ -9,7 +9,6 @@
     },
     {
       "key": "Audrey",
-      "bot_sid": "audrey",
       "state": "ai",
       "defaultLocation": "Cafe"
     }

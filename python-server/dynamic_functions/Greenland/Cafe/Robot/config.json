@@ -1,0 +1,10 @@
+{
+  "scene": "cafe",
+  "bot": "audrey",
+  "ownerSlot": "Owner",
+  "paths": [
+    "$Home"
+  ],
+  "knowsCallerName": false,
+  "seesTerminalCommands": false
+}

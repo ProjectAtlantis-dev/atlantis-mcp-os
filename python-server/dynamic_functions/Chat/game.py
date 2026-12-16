@@ -516,13 +516,23 @@ async def game_start(game_name: str, game_key: str) -> dict:
 
     Every AI slot not already in the world joins right after the humans.
     """
-    # Imported here: scene imports bot, which imports this module
-    from .scene import scene_check_roles
-    scene = _game_roster_scene(_game_read(game_name, game_key))
+    meta = _game_read(game_name, game_key)
+    scene = _game_roster_scene(meta)
     if not scene:
         raise RuntimeError(f"Game {game_key!r} has no roster scene")
     # A role naming someone outside the cast would only fail on that bot's first turn
-    scene_check_roles(game_name, scene)
+    if "roster_role" in meta:
+        roster_role = meta["roster_role"]
+        if roster_role:
+            from .roster import _load_game_roster
+            from .scene import validate_role_text
+            roster_rows = _load_game_roster(game_name, game_key)
+            cast_sids = {str(row.get("bot_sid") or "").strip() for row in roster_rows if row.get("bot_sid")}
+            validate_role_text(roster_role, cast_sids, f"Game {game_name!r} roster role")
+    else:
+        # Imported here: scene imports bot, which imports this module
+        from .scene import scene_check_roles
+        scene_check_roles(game_name, scene)
 
     result = await _game_set_state(game_name, game_key, GAME_STATE_RUNNING)
 

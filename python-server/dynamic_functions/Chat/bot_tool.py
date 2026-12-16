@@ -6,7 +6,7 @@ from typing import Any, Dict, List
 
 import atlantis
 
-from .common import _read_json, _write_json, game_path
+from .common import _read_json, _write_json, is_zone_app, zone_robot_dir
 from .game import require_membership
 from .tool import AtlantisSearchToolT
 
@@ -66,8 +66,11 @@ def _initialize_bot_tool_files(
     """Create missing per-game inventory files for AI bots without overwriting.
 
     A bot starts with the tool entries its role hands it in
-    <game_name>/Game/Roles/<sid>.tools.json, or none.
+    <App>/Robot/role.tools.json (zone apps) or
+    <App>/Robot/Roles/<sid>.tools.json (multi-bot games), or none.
     """
+    robot_dir = zone_robot_dir(game_name)
+    zone_app = is_zone_app(game_name)
     for row in roster:
         if row.get("ai") is not True:
             continue
@@ -75,7 +78,10 @@ def _initialize_bot_tool_files(
         path = _bot_tool_path(game_name, game_key, bot_sid)
         if os.path.exists(path):
             continue
-        role_tools_path = game_path(game_name, "Game", "Roles", f"{bot_sid}.tools.json")
+        if zone_app:
+            role_tools_path = os.path.join(robot_dir, "role.tools.json")
+        else:
+            role_tools_path = os.path.join(robot_dir, "Roles", f"{bot_sid}.tools.json")
         role_tools = _read_json(role_tools_path, None) if os.path.isfile(role_tools_path) else []
         if not isinstance(role_tools, list):
             raise ValueError(f"{role_tools_path} must be a JSON array of tool entries")

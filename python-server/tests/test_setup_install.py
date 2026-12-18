@@ -50,23 +50,20 @@ class SetupOnboardingTests(unittest.TestCase):
             mock.patch.object(setup_robot.atlantis, "client_command", new=client_cmd),
         ):
             status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
-            folders = asyncio.run(setup_robot.tool_folders())
 
         self.assertIn("[NEXT] test dialog UX", status)
         self.assertIn("Packages queued after housekeeping: Media.", status)
         self.assertIn("Finish housekeeping before starting package setup.", status)
-        self.assertNotIn("## Media", status)
+        self.assertNotIn("start_subjob", status)
         self.assertNotIn("Terrain", status)
         self.assertNotIn("terrain", status)
-        self.assertEqual(folders, ["$Media/Robot/Tools"])
+        self.assertFalse(hasattr(setup_robot, "tool_folders"))
         client_cmd.assert_not_awaited()
 
-    def test_status_in_progress_walks_active_package_after_housekeeping(self):
+    def test_status_in_progress_delegates_active_package_via_subjob_after_housekeeping(self):
         async def fake_cmd(command, data=None):
             if command == "@$Media/Robot/is_done":
                 return False
-            if command == "@$Media/Robot/get_status":
-                return "Media has 5 steps:\n1. [NEXT] set up image descriptions."
             raise AssertionError(f"Unexpected command: {command}")
 
         with (
@@ -80,7 +77,7 @@ class SetupOnboardingTests(unittest.TestCase):
 
         self.assertIn("Housekeeping steps are done.", status)
         self.assertIn("1. [NEXT] Media", status)
-        self.assertIn("## Media", status)
+        self.assertIn("start_subjob(robot='$Media/Robot'", status)
         self.assertIn("Finish Media before moving on.", status)
 
     def test_status_walks_multiple_configured_packages_in_order(self):
@@ -89,8 +86,6 @@ class SetupOnboardingTests(unittest.TestCase):
                 return True
             if command == "@$Voice/Robot/is_done":
                 return False
-            if command == "@$Voice/Robot/get_status":
-                return "Voice has 2 steps:\n1. [NEXT] install whisper."
             raise AssertionError(f"Unexpected command: {command}")
 
         with (
@@ -105,16 +100,14 @@ class SetupOnboardingTests(unittest.TestCase):
 
         self.assertIn("1. [done] Media", status)
         self.assertIn("2. [NEXT] Voice", status)
-        self.assertIn("## Voice", status)
-        self.assertNotIn("## Media", status)
+        self.assertIn("start_subjob(robot='$Voice/Robot'", status)
+        self.assertNotIn("start_subjob(robot='$Media/Robot'", status)
         self.assertIn("Finish Voice before moving on.", status)
 
     def test_status_after_all_packages_done_finishes_cleanly(self):
         async def fake_cmd(command, data=None):
             if command == "@$Media/Robot/is_done":
                 return True
-            if command == "@$Media/Robot/get_status":
-                return "Media is set up."
             raise AssertionError(f"Unexpected command: {command}")
 
         with (
@@ -125,14 +118,13 @@ class SetupOnboardingTests(unittest.TestCase):
         ):
             setup_main.record_dialog_check()
             status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
-            folders = asyncio.run(setup_robot.tool_folders())
 
-        self.assertIn("## Media", status)
+        self.assertIn("1. [done] Media", status)
         self.assertIn("All setup steps are done.", status)
+        self.assertNotIn("start_subjob", status)
         self.assertNotIn("Terrain", status)
         self.assertNotIn("terrain", status)
         self.assertNotIn("[NEXT]", status)
-        self.assertEqual(folders, ["$Media/Robot/Tools"])
 
     def test_dialog_ux_yes_records_check_per_game(self):
         modal_mock = mock.AsyncMock(return_value=True)

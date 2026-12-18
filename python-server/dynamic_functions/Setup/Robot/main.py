@@ -16,7 +16,8 @@ logger = logging.getLogger("dynamic_function")
 # Setup is the server's Package Manager. It walks onboarding in order:
 #   1. Internal housekeeping (Setup/main.py: remote connection, dialog UX)
 #   2. Each app folder listed in Setup/Robot/config.json "packages" (e.g. ["Media"])
-#      via @$<Folder>/Robot/is_done, @$<Folder>/Robot/get_status, and $<Folder>/Robot/Tools.
+#      checked via @$<Folder>/Robot/is_done and delegated as an explicit subjob
+#      via start_subjob(robot="$<Folder>/Robot", handoff=...).
 # Placeholder background: builder.jpg in the project root
 SETUP_BG_PATH = Path(__file__).absolute().parents[4] / "builder.jpg"
 SETUP_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
@@ -127,21 +128,18 @@ async def get_status(command_prefix: str, current_folder: str):
 
     if active_index is not None:
         active_folder = packages[active_index]
-        pkg_status = await _robot_status(f"${active_folder}/Robot", command_prefix, current_folder)
+        active_robot = f"${active_folder}/Robot"
         lines += [
             "",
-            f"## {active_folder}",
-            pkg_status,
-            "",
+            (
+                f"Next (package {active_folder}): call start_subjob("
+                f"robot={active_robot!r}, "
+                f"handoff='Setup housekeeping is complete; now setting up {active_folder}.') "
+                f"to switch into {active_folder}'s Robot context and install it."
+            ),
             f"Work on one Next at a time. Finish {active_folder} before moving on.",
         ]
         return "\n".join(lines)
-
-    # Every package is done; include each package's status so post-setup
-    # follow-ups (like Media offering to hand off a background vision server) surface.
-    for folder in packages:
-        pkg_status = await _robot_status(f"${folder}/Robot", command_prefix, current_folder)
-        lines += ["", f"## {folder}", pkg_status]
 
     lines += [
         "",
@@ -150,31 +148,8 @@ async def get_status(command_prefix: str, current_folder: str):
     return "\n".join(lines)
 
 
-@visible
-async def tool_folders() -> list[str]:
-    """
-    The package tool folders Chat loads into each setup round next to Setup's
-    own tools, from Setup/Robot/config.json "packages".
-    """
-    return [
-        f"${folder}/Robot/Tools"
-        for folder in setup_packages()
-        if (DYNAMIC_FUNCTIONS_PATH / folder / "Robot" / "Tools").is_dir()
-    ]
-
-
 async def _robot_is_done(robot: str) -> bool:
     done = await atlantis.client_command(f"@{robot}/is_done")
     if not isinstance(done, bool):
         raise TypeError(f"@{robot}/is_done returned {type(done).__name__}, expected a bool")
     return done
-
-
-async def _robot_status(robot: str, command_prefix: str, current_folder: str) -> str:
-    status = await atlantis.client_command(
-        f"@{robot}/get_status",
-        {"command_prefix": command_prefix, "current_folder": current_folder},
-    )
-    if not isinstance(status, str):
-        raise TypeError(f"@{robot}/get_status returned {type(status).__name__}, expected a string")
-    return status

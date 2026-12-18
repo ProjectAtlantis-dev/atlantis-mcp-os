@@ -112,13 +112,17 @@ def _optional_bool_field(raw: Dict[str, Any], key: str, default: bool, label: st
     return value
 
 
-def _optional_paths_field(raw: Dict[str, Any], label: str) -> List[str]:
-    if "paths" not in raw or raw["paths"] is None:
+def _optional_string_list_field(raw: Dict[str, Any], key: str, label: str) -> List[str]:
+    if key not in raw or raw[key] is None:
         return []
-    paths = raw["paths"]
-    if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
-        raise ValueError(f"{label} field 'paths' must be a list of non-empty strings")
-    return [p.strip() for p in paths]
+    values = raw[key]
+    if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
+        raise ValueError(f"{label} field {key!r} must be a list of non-empty strings")
+    return [v.strip() for v in values]
+
+
+def _optional_paths_field(raw: Dict[str, Any], label: str) -> List[str]:
+    return _optional_string_list_field(raw, "paths", label)
 
 
 def _validate_zone_config(raw: Any, label: str, *, default_scene: Optional[str] = None) -> Dict[str, Any]:
@@ -146,6 +150,8 @@ def _validate_zone_config(raw: Any, label: str, *, default_scene: Optional[str] 
         "role": role,
         "ownerSlot": _optional_string_field(raw, "ownerSlot", DEFAULT_OWNER_SLOT, label),
         "paths": _optional_paths_field(raw, label),
+        "packages": _optional_string_list_field(raw, "packages", label),
+        "allowSubjobs": _optional_bool_field(raw, "allowSubjobs", False, label),
         "knowsCallerName": _optional_bool_field(raw, "knowsCallerName", True, label),
         "seesTerminalCommands": _optional_bool_field(raw, "seesTerminalCommands", True, label),
     }

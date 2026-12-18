@@ -20,6 +20,12 @@ from .game import (
 )
 from .roster import _load_game_roster, roster_alone_text, roster_join_bot, roster_return, roster_visible_event_ids
 from .scene import scene_slot_default_location
+from .subjob import (
+    active_completed_subjobs,
+    active_subjob,
+    filter_transcript_for_subjob,
+    subjob_handoff_user_message,
+)
 from .turn import _game_knows_caller_name, _game_robot, _game_sees_terminal_commands, bot_turn
 
 logger = logging.getLogger("dynamic_function")
@@ -425,6 +431,13 @@ def _transcript_for_bot(
         copy.deepcopy(message) for message in transcript
         if message["_event_id"] in visible_event_ids
     ]
+    subjob_frame = active_subjob(game_name, game_key, bot_sid)
+    completed_subjobs = active_completed_subjobs(game_name, game_key, bot_sid)
+    prepared = filter_transcript_for_subjob(
+        prepared,
+        frame=subjob_frame,
+        completed=completed_subjobs,
+    )
     unknown_names_set: Set[str] = set()
     for row in roster:
         if _is_ai(row) or not row.get("sid"):
@@ -476,6 +489,8 @@ def _transcript_for_bot(
         scrubbed = _scrub_value(message, unknown_names)
         message.clear()
         message.update(scrubbed)
+    if subjob_frame is not None:
+        prepared.insert(0, subjob_handoff_user_message(subjob_frame))
     return prepared
 
 
@@ -633,12 +648,16 @@ async def _respond_as_bot(
     if not bot_sid:
         raise ValueError(f"Roster row {bot_record.get('key')!r} has no bot_sid")
 
+    visible_ids = roster_visible_event_ids(game_name, roster, raw_transcript, bot_record["key"])
+    visible_events = [m for m in transcript if m.get("_event_id") in visible_ids]
+    latest_event_id = visible_events[-1]["_event_id"] if visible_events else None
+
     bot_transcript = _transcript_for_bot(
         game_name=game_name, game_key=game_key,
         bot_sid=bot_sid,
         transcript=transcript,
         roster=roster,
-        visible_event_ids=roster_visible_event_ids(game_name, roster, raw_transcript, bot_record["key"]),
+        visible_event_ids=visible_ids,
     )
     roster_names = _roster_names_for_bot(
         game_name=game_name, game_key=game_key,
@@ -669,6 +688,7 @@ async def _respond_as_bot(
             roster_names=roster_names,
             tools=get_bot_tools(game_name, game_key, bot_sid),
             tool_argument_overrides=get_bot_tool_argument_overrides(game_name, game_key, bot_sid),
+            latest_event_id=latest_event_id,
         )
     except Exception as e:
         logger.exception("respond_as_bot failed")

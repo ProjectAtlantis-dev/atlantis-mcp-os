@@ -17,6 +17,15 @@ from typing import Callable, List, Dict, Any, Optional, Tuple, cast
 from .bot import load_bot, render_bot_prompt
 from .common import _read_json, _write_json, is_zone_app, silent_command, silently
 from .runner import _game_init_script, _has_game_init_script
+from .subjob import (
+    active_completed_subjobs,
+    active_subjob,
+    completed_subjobs_system_message,
+    robot_allows_subjobs,
+    robot_role_text,
+    subjob_handoff_user_message,
+    subjob_tool_specs,
+)
 from .zone import read_zone_app_config, zone_robot_term
 from .tool import (
     logger,
@@ -506,6 +515,8 @@ async def _build_round_tools(
     transcript: List[Dict[str, Any]],
     searched_queries: List[str],
     discovery_open: bool,
+    allow_start_subjob: bool = False,
+    allow_finish_subjob: bool = False,
 ) -> Tuple[
     List[OpenAITool],
     Dict[str, ToolLookupInfo],
@@ -529,6 +540,17 @@ async def _build_round_tools(
             raise ValueError(f"Zone tool {name!r} clashes with a tool in the bot's inventory")
         openai_tools.append(tool)
         tool_lookup[name] = zone_lookup[name]
+    if allow_start_subjob or allow_finish_subjob:
+        sj_tools, sj_lookup = subjob_tool_specs(
+            allow_start=allow_start_subjob,
+            allow_finish=allow_finish_subjob,
+        )
+        for tool in sj_tools:
+            name = tool["function"]["name"]
+            if name in tool_lookup:
+                raise ValueError(f"Subjob tool {name!r} clashes with an already loaded tool")
+            openai_tools.append(cast(OpenAITool, tool))
+            tool_lookup[name] = cast(ToolLookupInfo, sj_lookup[name])
     cursor = await _cursor_values()
     tool_bindings: Dict[str, Dict[str, Any]] = {}
     bind = _make_tool_binder(cursor, tool_argument_overrides, tool_bindings)
@@ -722,13 +744,13 @@ async def run_turn(
     system_prompt: Optional[str] = None,
     tools: Optional[List[AtlantisSearchToolT]] = None,
     tool_argument_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    latest_event_id: Optional[str] = None,
 ) -> Optional[str]:
     """Run a streaming tool-calling turn for a bot that has joined this game."""
     from .game import require_membership
 
     cfg = load_bot(game_name, game_key, bot_sid)
-    if system_prompt is None:
-        system_prompt = render_bot_prompt(game_name, game_key, bot_sid, roster_names)
+    explicit_system_prompt = system_prompt
 
     api_key_env = cfg["apiKeyEnv"]
     api_key = _chat_env(api_key_env) if api_key_env else ""
@@ -758,7 +780,19 @@ async def run_turn(
     # The bot's own searches this turn, rerun every round to rebuild its tools
     searched_queries: List[str] = []
     accumulated_text = ""
-    robot = _game_robot(game_name)
+    base_robot = _game_robot(game_name)
+    robot = base_robot
+    prev_frame_key: Optional[Tuple[Optional[str], Optional[str]]] = None
+
+    effective_overrides: Dict[str, Dict[str, Any]] = dict(tool_argument_overrides or {})
+    subjob_bound_args = {
+        "game_name": game_name,
+        "game_key": game_key,
+        "bot_sid": bot_sid,
+        "current_event_id": latest_event_id,
+    }
+    effective_overrides["start_subjob"] = subjob_bound_args
+    effective_overrides["finish_subjob"] = subjob_bound_args
 
     try:
         for turn_count in range(1, max_turns + 1):
@@ -766,6 +800,41 @@ async def run_turn(
             # The last round must answer in text: tool results requested here
             # would never be read back by the model.
             final_round = turn_count == max_turns
+
+            frame = active_subjob(game_name, game_key, bot_sid)
+            completed = active_completed_subjobs(game_name, game_key, bot_sid)
+            robot = frame["robot"] if frame is not None else base_robot
+            frame_key = (frame["robot"], frame.get("startedAt")) if frame is not None else (base_robot, None)
+            if prev_frame_key is None:
+                prev_frame_key = frame_key
+            elif frame_key != prev_frame_key:
+                # A start_subjob or finish_subjob call switched frames mid-turn:
+                # reset the working transcript and search history to the new frame.
+                searched_queries = []
+                if frame is not None:
+                    transcript = [subjob_handoff_user_message(frame)]
+                elif completed:
+                    last_done = completed[-1]
+                    transcript = [{
+                        "role": "user",
+                        "content": f"[Subjob finished: {last_done['robot']}] {last_done['summary']}",
+                    }]
+                else:
+                    transcript = []
+                prev_frame_key = frame_key
+
+            if explicit_system_prompt is not None:
+                round_system_prompt = explicit_system_prompt
+            elif frame is not None:
+                round_system_prompt = render_bot_prompt(
+                    game_name,
+                    game_key,
+                    bot_sid,
+                    roster_names,
+                    role_override=robot_role_text(frame["robot"]),
+                )
+            else:
+                round_system_prompt = render_bot_prompt(game_name, game_key, bot_sid, roster_names)
 
             # Run _robot_status FIRST so a utility-AI Robot selects this round's
             # behavior before _build_round_tools asks for allowed_tools().
@@ -784,15 +853,18 @@ async def run_turn(
             openai_tools, tool_lookup, tool_bindings, bind, found_note, is_tool_allowed = await _build_round_tools(
                 robot=robot,
                 tools=round_tools,
-                tool_argument_overrides=tool_argument_overrides or {},
+                tool_argument_overrides=effective_overrides,
                 transcript=transcript,
                 searched_queries=searched_queries,
                 discovery_open=discovery_open,
+                allow_start_subjob=robot_allows_subjobs(robot),
+                allow_finish_subjob=(frame is not None),
             )
-            status_messages = [m for m in (status_message, found_note) if m]
+            completed_note = completed_subjobs_system_message(completed)
+            status_messages = [m for m in (completed_note, status_message, found_note) if m]
 
             api_messages: List[Dict[str, Any]] = [
-                {'role': 'system', 'content': system_prompt}
+                {'role': 'system', 'content': round_system_prompt}
             ] + status_messages + transcript
 
             logger.info(f"Sending to {model}: {len(api_messages)} messages, {len(openai_tools)} tools")

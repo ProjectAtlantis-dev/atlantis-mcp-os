@@ -2,9 +2,8 @@ import logging
 
 logger = logging.getLogger("dynamic_function")
 
-# Tools/ holds the tools Astrid uses to install packages on this machine.
-# Chat loads Setup/Robot/Tools automatically for Setup's Robot, alongside any
-# package tool folders Setup/Robot/main.py names in tool_folders().
+# Tools/ holds Setup's housekeeping tools. Package setup runs in each package's
+# own Robot folder via start_subjob / finish_subjob (see Chat/subjob.py).
 
 
 @visible

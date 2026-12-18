@@ -18,7 +18,7 @@ import io
 import logging
 import os
 import re
-from typing import Any, Dict, List, Mapping, Set, TypedDict
+from typing import Any, Dict, List, Mapping, Optional, Set, TypedDict
 
 from PIL import Image
 
@@ -45,6 +45,7 @@ class BotConfigT(TypedDict):
     # OpenRouter provider preferences, sent verbatim as the request's `provider`
     routing: Dict[str, Any]
     prompt: str
+    personaPrompt: str
     image: str
 
 
@@ -80,6 +81,12 @@ def validate_bot_config(raw: Any) -> BotConfigT:
     if not _BOT_SID_RE.fullmatch(sid):
         raise ValueError(f"Invalid bot sid: {sid!r}")
     label = f"Bot {sid!r} config"
+    prompt = _require_str(raw, "prompt", label)
+    persona_raw = raw.get("personaPrompt")
+    if persona_raw is None:
+        persona_prompt = prompt
+    else:
+        persona_prompt = _require_str(raw, "personaPrompt", label)
     return BotConfigT(
         sid=sid,
         displayName=_require_str(raw, "displayName", label),
@@ -88,7 +95,8 @@ def validate_bot_config(raw: Any) -> BotConfigT:
         baseUrl=str(raw.get("baseUrl", "")),
         apiKeyEnv=str(raw.get("apiKeyEnv", "")),
         routing=_require_routing(raw, label),
-        prompt=_require_str(raw, "prompt", label),
+        prompt=prompt,
+        personaPrompt=persona_prompt,
         image=str(raw.get("image", "")),
     )
 
@@ -150,13 +158,30 @@ def require_persona_prompt(bot: BotConfigT) -> None:
         )
 
 
-def render_bot_prompt(game_name: str, game_key: str, bot_sid: str, roster_names: Mapping[str, str]) -> str:
+def render_bot_prompt(
+    game_name: str,
+    game_key: str,
+    bot_sid: str,
+    roster_names: Mapping[str, str],
+    *,
+    role_override: Optional[str] = None,
+) -> str:
     """Render a joined bot's prompt with this game's roster names.
+
+    When `role_override` is None, renders the cached game prompt (persona +
+    base zone role). When `role_override` is provided (e.g. during a subjob),
+    renders the bot's pure persona followed by `role_override` (if non-empty)
+    so the parent zone's role does not bleed into the subjob.
 
     Supported placeholders:
     - {{<sid>}} for any bot sid named in `roster_names`, including the current bot
     """
-    template = load_bot(game_name, game_key, bot_sid)["prompt"]
+    bot = load_bot(game_name, game_key, bot_sid)
+    if role_override is None:
+        template = bot["prompt"]
+    else:
+        role_text = role_override.strip()
+        template = f"{bot['personaPrompt']}\n\n{role_text}" if role_text else bot["personaPrompt"]
 
     def replace_bot(match: re.Match[str]) -> str:
         referenced_sid = match.group("sid")

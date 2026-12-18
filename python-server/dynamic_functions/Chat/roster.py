@@ -511,6 +511,7 @@ async def roster_join_bot(game_name: str, game_key: str, slot_key: str, bot: Bot
     if not scene:
         raise RuntimeError(f"Game {game_key!r} has no roster scene")
     location = scene_slot_default_location(game_name, scene, slot_key)
+    bot["personaPrompt"] = bot["prompt"]
     if "roster_role" in meta:
         roster_role = meta["roster_role"]
         if roster_role:

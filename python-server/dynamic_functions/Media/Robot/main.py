@@ -18,8 +18,9 @@ logger = logging.getLogger("dynamic_function")
 
 # Media's Robot sets Media up on this machine: image descriptions from a local
 # vision model, and image search through TypeSafe. It has no @enter/@exit:
-# Media is not a chat of its own. Setup's installer Robot asks for this
-# status and loads Robot/Tools into Astrid's rounds (see Setup/Robot/main.py).
+# Media is not a chat of its own. A bot clocks into $Media/Robot as an explicit
+# subjob (see Chat/subjob.py and Setup/Robot/main.py), which loads Media's
+# role.md, get_status, and Robot/Tools in a compartmentalized context.
 
 MEDIA_PATH = Path(__file__).absolute().parents[1]
 MEDIA_ENV_PATH = MEDIA_PATH / ".env"
@@ -105,7 +106,12 @@ async def get_status(command_prefix: str, current_folder: str):
             lines.append(
                 f"The vision server is still running in the background from setup. Offer to shut "
                 f"it down (call stop_vision_server if they want) so they can start "
-                f"{RUN_VISION_PATH} themselves in their own terminal next to runServer."
+                f"{RUN_VISION_PATH} themselves in their own terminal next to runServer. "
+                f"Once they have decided, call finish_subjob with a short summary to return."
+            )
+        else:
+            lines.append(
+                "Call finish_subjob with a short summary of what was set up to return to the parent job."
             )
     else:
         lines.append(f"Next (Media step {current}): {steps[current - 1]['fix']}")

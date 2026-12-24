@@ -511,8 +511,10 @@ class DynamicAdditionServer(Server):
         self.websocket_connections = set()  # Store active WebSocket connections
         self.service_connections = {} # Store active Service connections (e.g. cloud)
         self.awaitable_requests: Dict[str, asyncio.Future] = {} # For tracking awaitable commands
+        self.awaitable_request_clients: Dict[str, str] = {} # correlation_id -> client_id
         self.awaitable_request_timeout: float = SERVER_REQUEST_TIMEOUT # Timeout for these commands
         self.running_tool_tasks: Dict[str, asyncio.Task] = {} # request_id -> task, for notifications/cancelled
+        self.running_tool_clients: Dict[str, str] = {} # request_id -> client_id
         self.server_uuid: Optional[str] = None
         self.server_version: str = SERVER_VERSION
         self.mcp_sdk_version: str = MCP_SDK_VERSION
@@ -583,6 +585,46 @@ class DynamicAdditionServer(Server):
             raise NotImplementedError("SDK call_tool handler is not used by this server - use WebSocket handlers instead")
 
     # Initialization for function discovery
+
+    def cancel_pending_for_client(
+        self,
+        client_id: str,
+        reason: str = "Client disconnected",
+    ) -> tuple[int, int]:
+        """Fail pending awaitable requests and cancel running tool tasks for a dropped client."""
+        cancelled_awaitables = 0
+        matching_correlations = [
+            corr_id
+            for corr_id, cid in list(self.awaitable_request_clients.items())
+            if cid == client_id
+        ]
+        for corr_id in matching_correlations:
+            self.awaitable_request_clients.pop(corr_id, None)
+            future = self.awaitable_requests.pop(corr_id, None)
+            if future is not None and not future.done():
+                future.set_exception(McpError(ErrorData(code=INTERNAL_ERROR, message=reason)))
+                cancelled_awaitables += 1
+
+        cancelled_tasks = 0
+        matching_requests = [
+            req_id
+            for req_id, cid in list(self.running_tool_clients.items())
+            if cid == client_id
+        ]
+        for req_id in matching_requests:
+            task = self.running_tool_tasks.get(req_id)
+            if task is not None and not task.done():
+                task.cancel()
+                cancelled_tasks += 1
+            else:
+                self.running_tool_clients.pop(req_id, None)
+
+        if cancelled_awaitables or cancelled_tasks:
+            logger.warning(
+                f"🛑 Cancelled pending work for {client_id} ({reason}): "
+                f"{cancelled_awaitables} awaitable(s), {cancelled_tasks} running tool task(s)"
+            )
+        return cancelled_awaitables, cancelled_tasks
 
     async def send_awaitable_client_command(self,
                                       client_id_for_routing: str,
@@ -662,6 +704,8 @@ class DynamicAdditionServer(Server):
         # and can return a different loop, causing await to not block properly (multiple commands in flight)
         future = asyncio.get_running_loop().create_future()
         self.awaitable_requests[correlation_id] = future
+        if client_id_for_routing:
+            self.awaitable_request_clients[correlation_id] = client_id_for_routing
 
         logger.info(f"⏳ Preparing awaitable command '{command}' (correlationId: {correlation_id})")
 
@@ -706,6 +750,7 @@ class DynamicAdditionServer(Server):
 
         if not client_id_for_routing or client_id_for_routing not in client_connections:
             self.awaitable_requests.pop(correlation_id, None) # Clean up future
+            self.awaitable_request_clients.pop(correlation_id, None)
             logger.error(f"❌ Cannot send awaitable command '{command}': Client ID '{client_id_for_routing}' not found or invalid.")
             error_data = ErrorData(
                 code=-32602,
@@ -827,6 +872,7 @@ class DynamicAdditionServer(Server):
             if correlation_id in self.awaitable_requests:
                  logger.warning(f"🧹 Final cleanup: Future for {correlation_id} was still in awaitable_requests.")
                  self.awaitable_requests.pop(correlation_id, None)
+            self.awaitable_request_clients.pop(correlation_id, None)
 
     async def send_awaitable_stream(self,
                                     client_id_for_routing: str,
@@ -866,6 +912,8 @@ class DynamicAdditionServer(Server):
         # NOTE: Use get_running_loop(), NOT get_event_loop() - see send_awaitable_client_command
         future = asyncio.get_running_loop().create_future()
         self.awaitable_requests[correlation_id] = future
+        if client_id_for_routing:
+            self.awaitable_request_clients[correlation_id] = client_id_for_routing
 
         #logger.info(f"🌊 Server: Preparing awaitable stream '{message_type}' for client {client_id_for_routing} (correlationId: {correlation_id}, stream_id: {stream_id})")
 
@@ -892,6 +940,7 @@ class DynamicAdditionServer(Server):
 
         if not client_id_for_routing or client_id_for_routing not in client_connections:
             self.awaitable_requests.pop(correlation_id, None)
+            self.awaitable_request_clients.pop(correlation_id, None)
             logger.error(f"❌ Cannot send awaitable stream: Client ID '{client_id_for_routing}' not found or invalid.")
             error_data = ErrorData(
                 code=-32602,
@@ -962,6 +1011,7 @@ class DynamicAdditionServer(Server):
             if correlation_id in self.awaitable_requests:
                 logger.warning(f"🧹 Final cleanup: Future for stream {correlation_id} was still in awaitable_requests.")
                 self.awaitable_requests.pop(correlation_id, None)
+            self.awaitable_request_clients.pop(correlation_id, None)
 
     async def _create_tools_from_app_mappings(self) -> list[Tool]:
         """Create tools from app-specific function mappings, showing all function variants"""
@@ -3290,10 +3340,12 @@ class DynamicAdditionServer(Server):
                 }
             }
 
-        # Register this task so notifications/cancelled can cancel it by request_id
+        # Register this task so notifications/cancelled or client disconnect can cancel it
         current_task = asyncio.current_task()
         if request_id is not None and current_task is not None:
             self.running_tool_tasks[str(request_id)] = current_task
+            if client_id is not None:
+                self.running_tool_clients[str(request_id)] = client_id
 
         try:
             # Execute the tool (cloud connections only reach here)
@@ -3334,6 +3386,7 @@ class DynamicAdditionServer(Server):
         finally:
             if request_id is not None:
                 self.running_tool_tasks.pop(str(request_id), None)
+                self.running_tool_clients.pop(str(request_id), None)
 
     def _format_mcp_response(self, result: ToolResult, request_id: Optional[str], for_cloud: bool = False) -> dict:
         """Build MCP-compliant response with content + structuredContent.
@@ -3682,6 +3735,15 @@ class ServiceClient:
         self._suppressed_connect_error_count = 0
         self._connect_error_log_interval_seconds = 60
         logger.info(f"🎯 ServiceClient initialized with appName: '{self.appName}', serviceName: '{self.serviceName}'")
+
+    @property
+    def client_id(self) -> str:
+        """Stable client ID used in client_connections and pending request tracking."""
+        return f"cloud_{self._creation_time}_{id(self)}"
+
+    def _cancel_pending_requests(self, reason: str = "Cloud server disconnected") -> tuple[int, int]:
+        """Cancel any in-flight tool calls and awaitable commands tied to this cloud connection."""
+        return self.mcp_server.cancel_pending_for_client(self.client_id, reason=reason)
 
     def _flush_suppressed_connect_errors(self, context: str):
         """Emit one summary line for repeated connect_error events, if any were suppressed."""
@@ -4069,6 +4131,8 @@ class ServiceClient:
                 # Wait for disconnection
                 await self.sio.wait()
                 logger.info("☁️ Socket.IO connection closed (wait() returned)") # DEBUG ADDED
+                self.is_connected = False
+                self._cancel_pending_requests("Cloud server disconnected")
 
             except Exception as e:
                 # engineio doesn't close its aiohttp session when the websocket handshake fails;
@@ -4082,6 +4146,7 @@ class ServiceClient:
                     break
 
                 self.is_connected = False
+                self._cancel_pending_requests("Cloud server disconnected")
                 self.retry_count += 1
 
                 logger.error(f"❌ Cloud connection failed ({type(e).__name__}: {e}) for email={self.email}, api_key={'*' * len(self.api_key) if self.api_key else 'None'}, serviceName={self.serviceName}, appName={self.appName}")
@@ -4238,6 +4303,7 @@ class ServiceClient:
         async def disconnect(): # Ensure handler is async
             logger.warning("⚠️ DISCONNECTED FROM CLOUD SERVER! (disconnect event)") # DEBUG ADDED
             self.is_connected = False
+            self._cancel_pending_requests("Cloud server disconnected")
 
             # --- ADDED: Unregister this connection from the MCP server ---
             cloud_sid = self.sio.sid if self.sio else 'unknown_sid'
@@ -4291,6 +4357,7 @@ class ServiceClient:
                    correlation_id and correlation_id in self.mcp_server.awaitable_requests:
 
                     future = self.mcp_server.awaitable_requests.pop(correlation_id, None)
+                    self.mcp_server.awaitable_request_clients.pop(correlation_id, None)
                     if future and not future.done():
                         if "result" in params:
                             #logger.info(f"✅☁️ Received cloud result for awaitable command (correlationId: {correlation_id})")
@@ -4376,7 +4443,12 @@ class ServiceClient:
                 # This is an MCP JSON-RPC request
                 response = await self._process_mcp_request(data)
                 if response:
-                    await self.send_message('mcp_response', response)
+                    if self.is_connected:
+                        await self.send_message('mcp_response', response)
+                    else:
+                        logger.warning(
+                            f"⚠️ Dropping mcp_response for request {response.get('id')} because cloud connection is down"
+                        )
             else:
                 # Ignore non-JSON-RPC messages or log a warning
                 if isinstance(data, (dict, list)):
@@ -4395,7 +4467,7 @@ class ServiceClient:
         logger.warning(f"🔴 CLOUD PATH: {method}")
 
         # Use persistent cloud client ID for this connection
-        client_id = f"cloud_{self._creation_time}_{id(self)}"
+        client_id = self.client_id
         logger.debug(f"Created persistent cloud client ID: {client_id}")
 
         # Register this cloud client in client_connections (missing registration!)
@@ -4527,6 +4599,8 @@ class ServiceClient:
         """Disconnect from the cloud server"""
         logger.info("☁️ DISCONNECTING FROM CLOUD SERVER")
         self.connection_active = False
+        self.is_connected = False
+        self._cancel_pending_requests("Cloud server disconnected")
         if self.sio and self.is_connected:
             try:
                 await self.sio.disconnect()

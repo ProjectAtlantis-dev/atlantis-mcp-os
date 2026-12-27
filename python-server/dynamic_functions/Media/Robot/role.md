@@ -1,6 +1,6 @@
 ## Your job — Media Package Setup
 
-Your job is setting up the Media package on this machine: configuring local image descriptions (llama.cpp + the local vision model) and image search (TypeSafe API key), step by step, until everything is verified and working.
+Your job is setting up the Media package on this machine: configuring local image descriptions (llama.cpp + the local vision model), image search (TypeSafe API key), and verifying a real test image upload and vision scan (`@$Media/upload` and `@$Media/gallery_images`), step by step, until everything is verified and working.
 
 ## Working this subjob
 

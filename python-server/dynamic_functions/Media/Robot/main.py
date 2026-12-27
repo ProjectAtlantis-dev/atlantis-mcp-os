@@ -12,7 +12,11 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
+import atlantis
+
 from dynamic_functions.Chat.jev import JEV_ENV_PATH, typesafe_key
+from dynamic_functions.Media.caption import read_caption
+from dynamic_functions.Media.storage import media_folder
 
 logger = logging.getLogger("dynamic_function")
 
@@ -44,6 +48,7 @@ TYPESAFE_KEYS_URL = "https://console.typesafe.ai/keys"
 # Lists the account's models: proves the key without spending a System One request
 TYPESAFE_MODELS_URL = "https://api.typesafe.ai/v1/models"
 HTTP_TIMEOUT_SECONDS = 10
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 # Machine facts too slow or costly to re-prove every round. Setup describes
 # this machine, so this is global, not per game.
 CHECKS_PATH = Path(__file__).absolute().parent / "checks.json"
@@ -190,6 +195,57 @@ async def _check_typesafe_key() -> dict:
     return {"state": f"the TypeSafe key worked on {checked['checkedAt']}.", "fix": None}
 
 
+async def _check_upload_and_vision() -> dict:
+    caller = atlantis.get_caller()
+    if not caller:
+        raise RuntimeError("Media upload check requires a caller identity")
+    images_dir = media_folder(caller, "images")
+    images = (
+        sorted(
+            (
+                p
+                for p in images_dir.iterdir()
+                if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in IMAGE_SUFFIXES
+            ),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if images_dir.is_dir()
+        else []
+    )
+    if not images:
+        return {
+            "state": "no test image has been uploaded yet.",
+            "fix": (
+                "ask the user to upload a test image to verify uploads and the local vision scan: "
+                "have them run `@$Media/upload` and drop an image into the dropzone, then wait for "
+                "them to upload it."
+            ),
+        }
+
+    for img in images:
+        caption = read_caption(img)
+        if caption and isinstance(caption.get("description"), str) and caption["description"].strip():
+            model = caption.get("model") or "local vision model"
+            snippet = caption["description"].strip()
+            if len(snippet) > 120:
+                snippet = snippet[:117] + "..."
+            return {
+                "state": f"uploaded image {img.name} was scanned by {model} ({snippet!r}).",
+                "fix": None,
+            }
+
+    latest = images[0]
+    return {
+        "state": f"uploaded image {latest.name} is still being scanned by the vision model (no caption yet).",
+        "fix": (
+            "tell the user their image uploaded and the vision model is still scanning it "
+            "(they can also check `@$Media/gallery_images` in a few seconds); this status "
+            "updates once the description is ready."
+        ),
+    }
+
+
 MEDIA_STEPS = [
     # (name, steps that must be done first, check)
     ("set up image descriptions", (), _check_caption_config),
@@ -197,6 +253,7 @@ MEDIA_STEPS = [
     ("download the vision model", (1,), _check_vision_model),
     ("start image descriptions", (2, 3), _check_caption_server),
     ("set up image search", (), _check_typesafe_key),
+    ("test image upload and vision scan", (4, 5), _check_upload_and_vision),
 ]
 
 

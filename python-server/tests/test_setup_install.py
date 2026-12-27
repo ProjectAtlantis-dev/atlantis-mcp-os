@@ -246,6 +246,51 @@ class MediaVisionServerTests(unittest.TestCase):
         self.assertIn("Media is set up.", status)
         self.assertNotIn("stop_vision_server", status)
 
+    def test_check_upload_and_vision_requests_upload_when_empty(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(media_robot.atlantis, "get_caller", return_value="alice"),
+            mock.patch.object(media_robot, "media_folder", return_value=Path(tmpdir) / "images"),
+        ):
+            result = asyncio.run(media_robot._check_upload_and_vision())
+
+        self.assertIsNotNone(result["fix"])
+        self.assertIn("@$Media/upload", result["fix"])
+
+    def test_check_upload_and_vision_waits_for_caption_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            images_dir = Path(tmpdir) / "images"
+            images_dir.mkdir()
+            (images_dir / "abc_asuka.jpg").write_bytes(b"fake-jpg")
+            with (
+                mock.patch.object(media_robot.atlantis, "get_caller", return_value="alice"),
+                mock.patch.object(media_robot, "media_folder", return_value=images_dir),
+            ):
+                result = asyncio.run(media_robot._check_upload_and_vision())
+
+        self.assertIsNotNone(result["fix"])
+        self.assertIn("still being scanned", result["state"])
+
+    def test_check_upload_and_vision_done_when_captioned(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            images_dir = Path(tmpdir) / "images"
+            images_dir.mkdir()
+            img = images_dir / "abc_asuka.jpg"
+            img.write_bytes(b"fake-jpg")
+            img.with_name(img.name + ".json").write_text(
+                json.dumps({"description": "An anime figurine in a white dress.", "model": "qwen3-vl-8b"}),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(media_robot.atlantis, "get_caller", return_value="alice"),
+                mock.patch.object(media_robot, "media_folder", return_value=images_dir),
+            ):
+                result = asyncio.run(media_robot._check_upload_and_vision())
+
+        self.assertIsNone(result["fix"])
+        self.assertIn("abc_asuka.jpg", result["state"])
+        self.assertIn("qwen3-vl-8b", result["state"])
+
     def test_start_vision_server_spawns_run_vision_and_waits_for_health(self):
         fake_proc = mock.Mock()
         fake_proc.pid = 7777

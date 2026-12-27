@@ -25,6 +25,8 @@ ROBOT_ROLE_FILENAME = "role.md"
 ROBOT_LOCATIONS_DIRNAME = "Locations"
 ROBOT_SCENES_DIRNAME = "Scenes"
 DEFAULT_OWNER_SLOT = "Owner"
+DEFAULT_ZONE_MODE = "chat"
+VALID_ZONE_MODES = ("chat", "terminal")
 
 # Function name embedded in the description banner (`who`); Chat/roster.py
 # recognizes descriptions emitted here as scene notes rather than movement lines.
@@ -50,18 +52,46 @@ def _app_folder() -> str:
     return posixpath.dirname(script_folder)
 
 
-async def zone_enter(background: Path) -> str:
-    """Join the chat for the calling Robot's app: show its background, join the
-    game named after the app folder and bind the caller's terminal to the
-    app folder's chat shell (upserted by Node, keyed by folder)."""
+async def ensure_shell_mode(shell: str, mode: str = DEFAULT_ZONE_MODE) -> None:
+    """Switch the caller's shell into 'chat' (appMode=True) or 'terminal' (appMode=False) mode
+    when it is not already in that mode."""
+    if mode not in VALID_ZONE_MODES:
+        raise ValueError(f"mode must be one of {VALID_ZONE_MODES}, got {mode!r}")
+    ui = await silent_command(f"/env peek {json.dumps(shell)} ui")
+    if not isinstance(ui, dict):
+        raise TypeError(f"/env peek of shell {shell!r} ui returned {ui!r}, expected a dict")
+
+    terminal_on = ui.get("terminalMode") is True
+    app_on = ui.get("appMode") is True
+
+    if mode == "chat":
+        if not terminal_on:
+            await atlantis.client_command("/terminal on")
+        if not app_on:
+            await atlantis.client_command("/app on")
+    else:
+        if not terminal_on:
+            await atlantis.client_command("/terminal on")
+        elif app_on:
+            await atlantis.client_command("/app off")
+
+
+async def zone_enter(background: Path, *, mode: Optional[str] = None) -> str:
+    """Join the chat for the calling Robot's app: ensure the user's shell is in
+    the mode declared by Robot/config.json ('chat' by default), show its
+    background, join the game named after the app folder and bind the caller's
+    terminal to the app folder's chat shell (upserted by Node, keyed by folder)."""
     app_folder = _app_folder()
     app_name = posixpath.basename(app_folder)
-    logger.info(f"Entering zone {app_name}...")
+    shell = _caller_terminal()
+    resolved_mode = mode if mode is not None else read_zone_app_config(app_name)["mode"]
+    logger.info(f"Entering zone {app_name} (mode={resolved_mode})...")
 
+    await ensure_shell_mode(shell, mode=resolved_mode)
     await atlantis.set_background(str(background), vertical_align="center")
     # Preflight and chat read the game name from the cursor
     await atlantis.client_command("/cursor join", {"game_name": app_name})
-    await atlantis.client_command(f"/chat bind {json.dumps(app_folder)} {json.dumps(_caller_terminal())}")
+    await atlantis.client_command(f"/chat bind {json.dumps(app_folder)} {json.dumps(shell)}")
     return f"{app_name} entered"
 
 
@@ -144,10 +174,14 @@ def _validate_zone_config(raw: Any, label: str, *, default_scene: Optional[str] 
             raise ValueError(f"{label} field 'role' must not be empty when present")
     else:
         raise ValueError(f"{label} field 'role' must be a string or null")
+    mode = _optional_string_field(raw, "mode", DEFAULT_ZONE_MODE, label)
+    if mode not in VALID_ZONE_MODES:
+        raise ValueError(f"{label} field 'mode' must be one of {VALID_ZONE_MODES}, got {mode!r}")
     return {
         "scene": scene,
         "bot": bot,
         "role": role,
+        "mode": mode,
         "ownerSlot": _optional_string_field(raw, "ownerSlot", DEFAULT_OWNER_SLOT, label),
         "paths": _optional_paths_field(raw, label),
         "packages": _optional_string_list_field(raw, "packages", label),

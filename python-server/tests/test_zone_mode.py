@@ -21,37 +21,21 @@ from dynamic_functions.Chat import zone
 
 
 class ZoneShellModeTests(unittest.TestCase):
-    def test_chat_mode_from_plain_shell_enables_terminal_then_app(self):
-        client_cmd = mock.AsyncMock()
-        with (
-            mock.patch.object(zone, "silent_command", new=mock.AsyncMock(return_value={})),
-            mock.patch.object(zone.atlantis, "client_command", new=client_cmd),
-        ):
-            asyncio.run(zone.ensure_shell_mode("2", mode="chat"))
-
-        self.assertEqual(
-            [c.args[0] for c in client_cmd.await_args_list],
-            ["/terminal on", "/app on"],
-        )
-
-    def test_chat_mode_from_terminal_mode_enables_app_only(self):
+    def test_chat_mode_noop_when_already_in_chat_mode(self):
         client_cmd = mock.AsyncMock()
         with (
             mock.patch.object(
                 zone,
                 "silent_command",
-                new=mock.AsyncMock(return_value={"terminalMode": True, "appMode": False}),
+                new=mock.AsyncMock(return_value={"terminalMode": False, "appMode": False}),
             ),
             mock.patch.object(zone.atlantis, "client_command", new=client_cmd),
         ):
             asyncio.run(zone.ensure_shell_mode("2", mode="chat"))
 
-        self.assertEqual(
-            [c.args[0] for c in client_cmd.await_args_list],
-            ["/app on"],
-        )
+        client_cmd.assert_not_awaited()
 
-    def test_chat_mode_noop_when_already_in_chat_mode(self):
+    def test_chat_mode_from_terminal_or_app_mode_runs_terminal_off(self):
         client_cmd = mock.AsyncMock()
         with (
             mock.patch.object(
@@ -63,9 +47,19 @@ class ZoneShellModeTests(unittest.TestCase):
         ):
             asyncio.run(zone.ensure_shell_mode("2", mode="chat"))
 
-        client_cmd.assert_not_awaited()
+        self.assertEqual([c.args[0] for c in client_cmd.await_args_list], ["/terminal off"])
 
-    def test_terminal_mode_from_chat_mode_disables_app(self):
+    def test_terminal_mode_from_chat_mode_runs_terminal_on(self):
+        client_cmd = mock.AsyncMock()
+        with (
+            mock.patch.object(zone, "silent_command", new=mock.AsyncMock(return_value={})),
+            mock.patch.object(zone.atlantis, "client_command", new=client_cmd),
+        ):
+            asyncio.run(zone.ensure_shell_mode("2", mode="terminal"))
+
+        self.assertEqual([c.args[0] for c in client_cmd.await_args_list], ["/terminal on"])
+
+    def test_terminal_mode_from_app_mode_runs_app_off(self):
         client_cmd = mock.AsyncMock()
         with (
             mock.patch.object(
@@ -77,9 +71,19 @@ class ZoneShellModeTests(unittest.TestCase):
         ):
             asyncio.run(zone.ensure_shell_mode("2", mode="terminal"))
 
+        self.assertEqual([c.args[0] for c in client_cmd.await_args_list], ["/app off"])
+
+    def test_app_mode_from_chat_mode_runs_terminal_on_then_app_on(self):
+        client_cmd = mock.AsyncMock()
+        with (
+            mock.patch.object(zone, "silent_command", new=mock.AsyncMock(return_value={})),
+            mock.patch.object(zone.atlantis, "client_command", new=client_cmd),
+        ):
+            asyncio.run(zone.ensure_shell_mode("2", mode="app"))
+
         self.assertEqual(
             [c.args[0] for c in client_cmd.await_args_list],
-            ["/app off"],
+            ["/terminal on", "/app on"],
         )
 
     def test_zone_enter_calls_ensure_shell_mode_before_binding(self):
@@ -114,10 +118,11 @@ class ZoneShellModeTests(unittest.TestCase):
         cfg_default = zone._validate_zone_config({"scene": "demo", "bot": "taffy"}, "test")
         self.assertEqual(cfg_default["mode"], "chat")
 
-        cfg_term = zone._validate_zone_config(
-            {"scene": "demo", "bot": "taffy", "mode": "terminal"}, "test"
-        )
-        self.assertEqual(cfg_term["mode"], "terminal")
+        for valid in ("chat", "terminal", "app"):
+            cfg = zone._validate_zone_config(
+                {"scene": "demo", "bot": "taffy", "mode": valid}, "test"
+            )
+            self.assertEqual(cfg["mode"], valid)
 
         with self.assertRaises(ValueError):
             zone._validate_zone_config({"scene": "demo", "bot": "taffy", "mode": "bogus"}, "test")

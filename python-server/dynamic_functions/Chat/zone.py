@@ -26,7 +26,7 @@ ROBOT_LOCATIONS_DIRNAME = "Locations"
 ROBOT_SCENES_DIRNAME = "Scenes"
 DEFAULT_OWNER_SLOT = "Owner"
 DEFAULT_ZONE_MODE = "chat"
-VALID_ZONE_MODES = ("chat", "terminal")
+VALID_ZONE_MODES = ("chat", "terminal", "app")
 
 # Function name embedded in the description banner (`who`); Chat/roster.py
 # recognizes descriptions emitted here as scene notes rather than movement lines.
@@ -53,7 +53,8 @@ def _app_folder() -> str:
 
 
 async def ensure_shell_mode(shell: str, mode: str = DEFAULT_ZONE_MODE) -> None:
-    """Switch the caller's shell into 'chat' (appMode=True) or 'terminal' (appMode=False) mode
+    """Switch the caller's shell into 'chat' (terminalMode=False), 'terminal'
+    (terminalMode=True, appMode=False), or 'app' (terminalMode=True, appMode=True)
     when it is not already in that mode."""
     if mode not in VALID_ZONE_MODES:
         raise ValueError(f"mode must be one of {VALID_ZONE_MODES}, got {mode!r}")
@@ -65,15 +66,18 @@ async def ensure_shell_mode(shell: str, mode: str = DEFAULT_ZONE_MODE) -> None:
     app_on = ui.get("appMode") is True
 
     if mode == "chat":
-        if not terminal_on:
-            await atlantis.client_command("/terminal on")
-        if not app_on:
-            await atlantis.client_command("/app on")
-    else:
+        if terminal_on or app_on:
+            await atlantis.client_command("/terminal off")
+    elif mode == "terminal":
         if not terminal_on:
             await atlantis.client_command("/terminal on")
         elif app_on:
             await atlantis.client_command("/app off")
+    else:  # mode == "app"
+        if not terminal_on:
+            await atlantis.client_command("/terminal on")
+        if not app_on:
+            await atlantis.client_command("/app on")
 
 
 async def zone_enter(background: Path, *, mode: Optional[str] = None) -> str:

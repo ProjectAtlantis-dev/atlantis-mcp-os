@@ -274,8 +274,10 @@ def _read_visitors(game_name: str, game_key: str) -> Dict[str, Any]:
 
 async def _user_terminal() -> Tuple[str, str, str]:
     """(command prefix, current folder, how the user types) from the caller's
-    shell env: ui.appMode is set when they type in the chat window, where a
-    Multix command needs a leading /; a terminal takes it bare."""
+    shell env: when ui.terminalMode is not True, they type in the chat window
+    where plain text is chat and Multix commands need a leading /; when
+    ui.terminalMode is True (Multix or App mode), plain text runs as a Multix
+    command directly and chat requires a leading quote."""
     shell = atlantis.get_caller_shell_path()
     if not shell:
         raise RuntimeError("No caller shell; a zone's bot turn must run from the user's terminal")
@@ -285,14 +287,15 @@ async def _user_terminal() -> Tuple[str, str, str]:
         raise TypeError(f"/env peek of shell {shell!r} returned {ui!r} and {path!r}, expected objects")
     folder = "/" + "/".join(path["current"])
 
-    if ui.get("appMode") is True:
+    if ui.get("terminalMode") is not True:
         return "/", folder, (
             "The user types in the chat window: plain text goes to the chat, a line starting "
             "with / runs a Multix command and a line starting with @ calls a tool, so every "
             "Multix command you give them starts with /.")
     return "", folder, (
         "The user types in a Multix terminal, not the chat window: a line runs as a Multix "
-        "command exactly as typed and a line starting with @ calls a tool. Never tell them to "
+        "command exactly as typed, a line starting with @ calls a tool, and a line starting "
+        "with ' (single quote) sends chat without leaving terminal mode. Never tell them to "
         "put / in front of a command.")
 
 

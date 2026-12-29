@@ -95,6 +95,11 @@ other's whereabouts through their prompts; `bot_locate` answers that, and is
 found only through `search`. Search discovery strips the arguments the turn
 binds itself (`game_key`, `bot_sid`) from the schema the model sees.
 
+Tools a bot finds, through its own `search` or the automatic search of recent
+chat, stay available in later rounds and replies (`retained.py`). Each bot keeps
+its 20 most recently used per game, with a separate list for each active
+subjob. A tool that fails and turns out to be deleted or disconnected is dropped.
+
 ## Runtime
 
 These files are dynamically loaded by the Atlantis MCP server that hosts them.

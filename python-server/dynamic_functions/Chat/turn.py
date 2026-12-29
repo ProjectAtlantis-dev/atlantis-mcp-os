@@ -16,6 +16,7 @@ from typing import Callable, List, Dict, Any, Optional, Tuple, cast
 
 from .bot import load_bot, render_bot_prompt
 from .common import _read_json, _write_json, is_zone_app, silent_command, silently
+from .retained import MAX_RETAINED_TOOLS, RetainedToolT, RetainedTools
 from .runner import _game_init_script, _has_game_init_script
 from .subjob import (
     active_completed_subjobs,
@@ -29,7 +30,7 @@ from .subjob import (
 from .zone import read_zone_app_config, zone_robot_term
 from .tool import (
     logger,
-    AtlantisSearchToolT, OpenAITool, ToolLookupInfo,
+    AtlantisSearchToolT, DiscoveryRowT, OpenAITool, ToolLookupInfo,
     _repair_json, _signature_name, coerce_args_to_schema, convert_discovery_rows,
     convert_folder_rows, convert_search_tools, ROBOT_FOLDER,
 )
@@ -516,7 +517,7 @@ async def _build_round_tools(
     tools: List[AtlantisSearchToolT],
     tool_argument_overrides: Dict[str, Dict[str, Any]],
     transcript: List[Dict[str, Any]],
-    searched_queries: List[str],
+    retained: RetainedTools,
     discovery_open: bool,
     allow_start_subjob: bool = False,
     allow_finish_subjob: bool = False,
@@ -530,11 +531,11 @@ async def _build_round_tools(
 ]:
     """One round's tool list, rebuilt from scratch so a tool run last round
     cannot leave it stale: the bot's inventory, bound to the current cursor,
-    plus what the recent conversation asks for and every search the bot has
-    made this turn, rerun against the system as it is now. The bot's own
-    tools come first, then its zone's, then search. Also returns a system
-    note saying what the search of the recent conversation found, so the bot
-    knows when nothing fits instead of guessing."""
+    plus what the recent conversation asks for and the tools retained from
+    earlier searches. The bot's own tools come first, then its zone's, then
+    search, then found tools. Also returns a system note saying what the
+    search of the recent conversation found, so the bot knows when nothing
+    fits instead of guessing."""
     openai_tools, tool_lookup = convert_search_tools(tools)
     zone_tools, zone_lookup, allowed_zone_tools, zone_app_term = await _robot_tools(robot)
     for tool in zone_tools:
@@ -577,24 +578,101 @@ async def _build_round_tools(
         return True
 
     recent = _recent_spoken_text(transcript, _PRELOAD_SEARCH_LINES)
-    found_note = None
+    found: List[str] = []
     if recent:
         found, _added = await _discover(
-            recent, openai_tools, tool_lookup, bind, is_tool_allowed=is_tool_allowed
+            recent, openai_tools, tool_lookup, bind, retained, is_tool_allowed=is_tool_allowed
         )
         logger.info(f"Round search for {recent[:200]!r}: {found}")
-        found_note = {'role': 'system', 'content': (
-            f"Tools that fit what was just said, in your tools this round: {', '.join(found)}."
-            if found else
-            "No tool on the user's search path fits what was just said. If they asked "
-            "for a tool, say plainly that there is none; never offer one you have not seen."
-        )}
-    for query in searched_queries:
-        found, _added = await _discover(
-            query, openai_tools, tool_lookup, bind, is_tool_allowed=is_tool_allowed
-        )
-        logger.info(f"Round search for {query[:200]!r}: {found}")
+    # After the search, so the cap has already dropped what it pushed out
+    kept, _added, _entries = _offer_rows(
+        retained.rows(), openai_tools, tool_lookup, bind, is_tool_allowed=is_tool_allowed
+    )
+    earlier = [name for name in kept if name not in found]
+    logger.info(f"Retained from earlier searches: {earlier}")
+    found_note = _found_note(found, earlier) if recent else None
     return openai_tools, tool_lookup, tool_bindings, bind, found_note, is_tool_allowed
+
+
+def _found_note(found: List[str], earlier: List[str]) -> Dict[str, str]:
+    """Tell the bot what the search of the recent conversation matched, apart
+    from the tools it still has from earlier searches."""
+    lines: List[str] = []
+    if found:
+        lines.append(f"Tools that fit what was just said, in your tools this round: {', '.join(found)}.")
+    if earlier:
+        lines.append(f"Tools you found earlier and can still call: {', '.join(earlier)}.")
+    if not found:
+        lines.append(
+            "No new tool on the user's search path fits what was just said. If they asked for a "
+            "tool and none of your tools does it, say plainly that there is none; never offer "
+            "one you have not seen."
+        )
+    return {'role': 'system', 'content': "\n".join(lines)}
+
+
+def _offer_rows(
+    rows: List[DiscoveryRowT],
+    openai_tools: List[OpenAITool],
+    tool_lookup: Dict[str, ToolLookupInfo],
+    bind: ToolBinder,
+    *,
+    is_tool_allowed: Optional[Callable[[ToolLookupInfo], bool]] = None,
+) -> Tuple[List[str], List[str], List[RetainedToolT]]:
+    """Add the tools in /search rows to this round.
+
+    Returns the names of every callable tool in the rows, a "name: description"
+    line for each one newly added, and the retainable entry of each one newly
+    added. Each added tool is bound first, so the model never sees or fills
+    the parameters this turn supplies.
+    """
+    # Zone tools are loaded under bare names ('take_order') while /search prefixes
+    # them ('Atlantis__Cafe__take_order'); skip duplicates pointing at the same tool.
+    existing_by_suffix = {
+        info["searchTerm"].lstrip("%$~").lower(): existing_name
+        for existing_name, info in tool_lookup.items()
+    }
+    names: List[str] = []
+    added: List[str] = []
+    entries: List[RetainedToolT] = []
+    for row in rows:
+        # Rows the bot may not call (disconnected, Robot folders) convert to nothing
+        row_tools, row_lookup = convert_discovery_rows([row])
+        if not row_tools:
+            continue
+        tool = row_tools[0]
+        name = tool["function"]["name"]
+        lookup = row_lookup[name]
+        if is_tool_allowed is not None and not is_tool_allowed(lookup):
+            logger.info(f"skip {name!r}: disallowed by active Robot behavior")
+            continue
+        if name in tool_lookup:
+            logger.info(f"skip {name!r}: already loaded this reply")
+            names.append(name)
+            continue
+        disc_path = lookup["searchTerm"].lstrip("%$~").lower()
+        alias = next(
+            (existing_name for suffix, existing_name in existing_by_suffix.items()
+             if disc_path.endswith("/" + suffix) or disc_path == suffix),
+            None,
+        )
+        if alias is not None:
+            logger.info(f"skip {name!r}: already loaded as {alias!r}")
+            names.append(alias)
+            continue
+        bind(tool, lookup)
+        openai_tools.append(tool)
+        tool_lookup[name] = lookup
+        existing_by_suffix[disc_path] = name
+        names.append(name)
+        added.append(
+            f"{name}: {tool['function'].get('description', '')}".rstrip()
+        )
+        entries.append({"searchTerm": lookup["searchTerm"], "row": row})
+        # One search never offers more than the bot can retain
+        if len(entries) == MAX_RETAINED_TOOLS:
+            break
+    return names, added, entries
 
 
 async def _discover(
@@ -602,14 +680,15 @@ async def _discover(
     openai_tools: List[OpenAITool],
     tool_lookup: Dict[str, ToolLookupInfo],
     bind: ToolBinder,
+    retained: RetainedTools,
     *,
     is_tool_allowed: Optional[Callable[[ToolLookupInfo], bool]] = None,
 ) -> Tuple[List[str], List[str]]:
-    """Run /search and add newly discovered tools to this model turn.
+    """Run /search, add newly discovered tools to this model turn and retain
+    them for later ones.
 
     Returns the names of every callable tool found and a "name: description"
-    line for each one newly added. Each added tool is bound first, so the
-    model never sees or fills the parameters this turn supplies.
+    line for each one newly added.
     """
     command = "/search"
     results = await _search_rows(value)
@@ -621,50 +700,32 @@ async def _discover(
     if not isinstance(results, list):
         raise TypeError(f"{command} returned {type(results).__name__}, expected a list")
 
-    # Rows the bot may not call (disconnected, Robot folders) count as nothing
-    discovered_tools, discovered_lookup = convert_discovery_rows(results)
-    # Zone tools are loaded under bare names ('take_order') while /search prefixes
-    # them ('Atlantis__Cafe__take_order'); skip duplicates pointing at the same tool.
-    existing_by_suffix = {
-        info["searchTerm"].lstrip("%$~").lower(): existing_name
-        for existing_name, info in tool_lookup.items()
-    }
-    added: List[str] = []
-    returned_names: List[str] = []
-    for tool in discovered_tools:
-        name = tool["function"]["name"]
-        lookup = discovered_lookup[name]
-        if is_tool_allowed is not None and not is_tool_allowed(lookup):
-            logger.info(f"{command}: skip {name!r}: disallowed by active Robot behavior")
-            continue
-        if name in tool_lookup:
-            logger.info(f"{command}: skip {name!r}: already loaded this reply")
-            returned_names.append(name)
-            continue
-        disc_path = lookup["searchTerm"].lstrip("%$~").lower()
-        alias = next(
-            (existing_name for suffix, existing_name in existing_by_suffix.items()
-             if disc_path.endswith("/" + suffix) or disc_path == suffix),
-            None,
-        )
-        if alias is not None:
-            logger.info(f"{command}: skip {name!r}: already loaded as {alias!r}")
-            returned_names.append(alias)
-            continue
-        bind(tool, lookup)
-        openai_tools.append(tool)
-        tool_lookup[name] = lookup
-        existing_by_suffix[disc_path] = name
-        returned_names.append(name)
-        added.append(
-            f"{name}: {tool['function'].get('description', '')}".rstrip()
-        )
+    names, added, entries = _offer_rows(
+        results, openai_tools, tool_lookup, bind, is_tool_allowed=is_tool_allowed
+    )
+    # A match on a tool already retained and loaded this round counts as a use
+    for name in reversed(names):
+        if name in tool_lookup and retained.holds(tool_lookup[name]["searchTerm"]):
+            retained.touch(tool_lookup[name]["searchTerm"])
+    retained.remember(entries)
+
     # Search never hands out Robot rows, but a match on a zone tool the bot
     # already holds is still a match
     matched = {_signature_name(row["tool"]) for row in results if row.get("tool")}
     held = [name for name, lookup in tool_lookup.items()
-            if lookup["functionName"] in matched and name not in returned_names]
-    return returned_names + held, added
+            if lookup["functionName"] in matched and name not in names]
+    return names + held, added
+
+
+async def _tool_is_gone(search_term: str) -> bool:
+    """Whether a tool that just failed no longer exists or is disconnected."""
+    folder, name = posixpath.split(search_term)
+    try:
+        rows = await _ls(folder)
+    except McpError as e:
+        logger.warning(f"/ls {folder} failed, treating {search_term} as gone: {e.error.message}")
+        return True
+    return not _defines([row for row in rows if row.get("is_connected")], name)
 
 
 async def _execute_discovery_tool(
@@ -673,6 +734,7 @@ async def _execute_discovery_tool(
     openai_tools: List[OpenAITool],
     tool_lookup: Dict[str, ToolLookupInfo],
     bind: ToolBinder,
+    retained: RetainedTools,
     *,
     is_tool_allowed: Optional[Callable[[ToolLookupInfo], bool]] = None,
 ) -> str:
@@ -685,7 +747,7 @@ async def _execute_discovery_tool(
         raise ValueError(f"{tool_key} requires {argument_name!r}")
 
     found, added = await _discover(
-        value, openai_tools, tool_lookup, bind, is_tool_allowed=is_tool_allowed
+        value, openai_tools, tool_lookup, bind, retained, is_tool_allowed=is_tool_allowed
     )
     if not found:
         return (
@@ -693,7 +755,7 @@ async def _execute_discovery_tool(
             f"do not retry with synonyms."
         )
     if not added:
-        return f"{tool_key} found tools for {value!r}, but they were already loaded."
+        return f"{tool_key} found tools you already have for {value!r}: {', '.join(found)}."
     return "Added tools to this turn:\n" + "\n".join(f"- {item}" for item in added)
 
 
@@ -780,8 +842,6 @@ async def run_turn(
     max_turns = 10
     discovery_calls = 0
     discovery_open = True
-    # The bot's own searches this turn, rerun every round to rebuild its tools
-    searched_queries: List[str] = []
     accumulated_text = ""
     base_robot = _game_robot(game_name)
     robot = base_robot
@@ -812,8 +872,7 @@ async def run_turn(
                 prev_frame_key = frame_key
             elif frame_key != prev_frame_key:
                 # A start_subjob or finish_subjob call switched frames mid-turn:
-                # reset the working transcript and search history to the new frame.
-                searched_queries = []
+                # reset the working transcript to the new frame.
                 if frame is not None:
                     transcript = [subjob_handoff_user_message(frame)]
                 elif completed:
@@ -853,12 +912,14 @@ async def run_turn(
                 if not has_unknown_visitor(game_name, game_key, bot_sid):
                     round_tools = [t for t in round_tools if t.get("tool_name") != "remember_visitor"]
 
+            # Per frame: a subjob's found tools stay out of its parent's list
+            retained = RetainedTools(game_name, game_key, bot_sid, frame)
             openai_tools, tool_lookup, tool_bindings, bind, found_note, is_tool_allowed = await _build_round_tools(
                 robot=robot,
                 tools=round_tools,
                 tool_argument_overrides=effective_overrides,
                 transcript=transcript,
-                searched_queries=searched_queries,
+                retained=retained,
                 discovery_open=discovery_open,
                 allow_start_subjob=robot_allows_subjobs(robot),
                 allow_finish_subjob=(frame is not None),
@@ -1108,9 +1169,9 @@ async def run_turn(
                                 openai_tools,
                                 tool_lookup,
                                 bind,
+                                retained,
                                 is_tool_allowed=is_tool_allowed,
                             )
-                            searched_queries.append(str(arguments["query"]).strip())
                         if discovery_calls >= _MAX_DISCOVERY_CALLS:
                             discovery_open = False
                             _close_discovery(openai_tools, tool_lookup)
@@ -1122,6 +1183,8 @@ async def run_turn(
                                 f"Discovery closed after {discovery_calls} calls"
                             )
                     else:
+                        if retained.holds(search_term):
+                            retained.touch(search_term)
                         try:
                             tool_result = await execute_tool(
                                 search_term=search_term,
@@ -1137,6 +1200,10 @@ async def run_turn(
                                 level="ERROR",
                             )
                             await atlantis.tool_result(search_term, tool_result)
+                            if retained.holds(search_term) and await _tool_is_gone(search_term):
+                                logger.info(f"Dropping retained tool {search_term}: gone")
+                                retained.forget(search_term)
+                                tool_result += f"\n\n{tool_key} is no longer available."
                     transcript.append({
                         'role': 'tool',
                         'tool_call_id': tc['id'],

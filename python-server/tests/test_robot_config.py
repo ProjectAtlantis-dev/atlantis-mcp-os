@@ -47,38 +47,16 @@ def _fake_bot(sid: str, display_name: str) -> dict:
 
 class RobotConfigFilesTests(unittest.TestCase):
     def test_games_have_no_chat_boilerplate_folders(self):
-        for game_name in ("Setup", "Demo", "Greenland", "Cafe"):
+        for game_name in ("Setup", "Demo"):
             chat_dir = PYTHON_SERVER / "dynamic_functions" / "Chat" / game_name
             self.assertFalse((chat_dir / "init.py").exists())
             self.assertFalse((chat_dir / "main.py").exists())
             self.assertFalse((chat_dir / "Game").exists())
             self.assertTrue(chat_common.has_robot_game(game_name))
-
-        for game_name in ("Setup", "Demo"):
             self.assertTrue(chat_common.is_zone_app(game_name))
             self.assertEqual(chat_turn._game_robot(game_name), f"${game_name}/Robot")
             self.assertTrue(chat_turn._game_knows_caller_name(game_name))
             self.assertTrue(chat_turn._game_sees_terminal_commands(game_name))
-
-        # Cafe lives nested under Greenland/Cafe/Robot
-        self.assertTrue(chat_common.is_zone_app("Cafe"))
-        self.assertEqual(
-            Path(chat_common.zone_robot_dir("Cafe")),
-            PYTHON_SERVER / "dynamic_functions" / "Greenland" / "Cafe" / "Robot",
-        )
-        self.assertEqual(chat_turn._game_robot("Cafe"), "$Greenland/Cafe/Robot")
-        self.assertFalse(chat_turn._game_knows_caller_name("Cafe"))
-        self.assertFalse(chat_turn._game_sees_terminal_commands("Cafe"))
-
-        # Greenland is a multi-bot game under Greenland/Robot (not a single-bot zone)
-        self.assertFalse(chat_common.is_zone_app("Greenland"))
-        self.assertEqual(
-            Path(chat_common.zone_robot_dir("Greenland")),
-            PYTHON_SERVER / "dynamic_functions" / "Greenland" / "Robot",
-        )
-        self.assertIsNone(chat_turn._game_robot("Greenland"))
-        self.assertFalse(chat_turn._game_knows_caller_name("Greenland"))
-        self.assertTrue(chat_turn._game_sees_terminal_commands("Greenland"))
 
     def test_setup_and_demo_configs_and_roles(self):
         setup_cfg = chat_zone.read_zone_app_config("Setup")
@@ -97,7 +75,6 @@ class RobotConfigFilesTests(unittest.TestCase):
         zone_cases = (
             ("Setup", "setup", PYTHON_SERVER / "dynamic_functions" / "Setup" / "Robot" / "Scenes"),
             ("Demo", "demo", PYTHON_SERVER / "dynamic_functions" / "Demo" / "Robot" / "Scenes"),
-            ("Cafe", "cafe", PYTHON_SERVER / "dynamic_functions" / "Greenland" / "Cafe" / "Robot" / "Scenes"),
         )
         for game_name, scene_name, robot_scenes in zone_cases:
             self.assertEqual(Path(chat_scene._scenes_dir(game_name)), robot_scenes)
@@ -108,17 +85,10 @@ class RobotConfigFilesTests(unittest.TestCase):
             self.assertEqual(len(ai_slots), 1)
             self.assertNotIn("bot_sid", ai_slots[0])
 
-        self.assertEqual(
-            Path(chat_scene._scenes_dir("Greenland")),
-            PYTHON_SERVER / "dynamic_functions" / "Greenland" / "Robot" / "Scenes",
-        )
-        chat_scene.scene_check_roles("Greenland", "kitty_lobby")
-
     def test_zone_locations_live_in_robot_folder_not_chat(self):
         zone_cases = (
             ("Setup", "Setup", PYTHON_SERVER / "dynamic_functions" / "Setup" / "Robot" / "Locations"),
             ("Demo", "Demo", PYTHON_SERVER / "dynamic_functions" / "Demo" / "Robot" / "Locations"),
-            ("Cafe", "Cafe", PYTHON_SERVER / "dynamic_functions" / "Greenland" / "Cafe" / "Robot" / "Locations"),
         )
         for game_name, loc_name, robot_locations in zone_cases:
             self.assertEqual(Path(chat_location._locations_dir(game_name)), robot_locations)
@@ -132,16 +102,6 @@ class RobotConfigFilesTests(unittest.TestCase):
             PYTHON_SERVER / "dynamic_functions" / "Setup" / "Robot" / "Locations" / "Setup" / "image.png",
         )
         self.assertTrue(setup_image.is_file())
-        self.assertEqual(
-            Path(chat_location._locations_dir("Greenland")),
-            PYTHON_SERVER / "dynamic_functions" / "Greenland" / "Robot" / "Locations",
-        )
-        lobby_image = Path(chat_location.location_image_path("Greenland", "Lobby"))
-        self.assertEqual(
-            lobby_image,
-            PYTHON_SERVER / "dynamic_functions" / "Greenland" / "Robot" / "Locations" / "Lobby" / "image.png",
-        )
-        self.assertTrue(lobby_image.is_file())
 
     def test_zone_config_defaults_and_strict_validation(self):
         with tempfile.TemporaryDirectory() as tmpdir:

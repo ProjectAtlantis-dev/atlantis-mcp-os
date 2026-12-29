@@ -43,7 +43,7 @@ def _sample_bot(sid: str = "astrid", display_name: str = "Astrid") -> dict:
 class SubjobTests(unittest.TestCase):
     def test_validate_robot_term_and_opt_in(self):
         self.assertEqual(chat_subjob.validate_robot_term("$Media/Robot"), "$Media/Robot")
-        self.assertEqual(chat_subjob.validate_robot_term("$Greenland/Cafe/Robot/"), "$Greenland/Cafe/Robot")
+        self.assertEqual(chat_subjob.validate_robot_term("$Outer/Inner/Robot/"), "$Outer/Inner/Robot")
 
         for bad in ("", "Media/Robot", "$Media", "$../Media/Robot", "$Media/NotRobot"):
             with self.assertRaises(ValueError):
@@ -51,7 +51,6 @@ class SubjobTests(unittest.TestCase):
 
         self.assertTrue(chat_subjob.robot_allows_subjobs("$Setup/Robot"))
         self.assertFalse(chat_subjob.robot_allows_subjobs("$Demo/Robot"))
-        self.assertFalse(chat_subjob.robot_allows_subjobs("$Greenland/Cafe/Robot"))
         self.assertFalse(chat_subjob.robot_allows_subjobs("$Media/Robot"))
 
         media_role = chat_subjob.robot_role_text("$Media/Robot")

@@ -70,10 +70,6 @@ python-server/dynamic_functions/Media/**/*.py[cod]
 !python-server/dynamic_functions/Demo/**
 python-server/dynamic_functions/Demo/**/__pycache__/
 python-server/dynamic_functions/Demo/**/*.py[cod]
-!python-server/dynamic_functions/Greenland/
-!python-server/dynamic_functions/Greenland/**
-python-server/dynamic_functions/Greenland/**/__pycache__/
-python-server/dynamic_functions/Greenland/**/*.py[cod]
 # Users/<caller>/ holds uploaded media shared by the media apps and is not tracked.
 python-server/dynamic_functions/Users/
 # Secrets. The global .env* rule is undone by the !<App>/** rules above, so
@@ -119,4 +115,3 @@ python-server/dynamic_functions copy 2/
 python-server/dynamic_functions copy/
 python-server/dynamic_functions/Chat/.DS_Store
 python-server/dynamic_functions/Chat/Setup/.DS_Store
-python-server/dynamic_functions/Chat/Greenland/.DS_Store

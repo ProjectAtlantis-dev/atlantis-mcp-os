@@ -20,13 +20,14 @@ logger = logging.getLogger("dynamic_function")
 #   1. Internal housekeeping (Setup/main.py: remote connection, dialog UX)
 #   2. Each package entry listed in Setup/Robot/config.json "packages":
 #      - string (e.g. "Media") for bundled packages
-#      - {"folder": "Terrain", "repo": "https://..."} for external git packages
+#      - {"folder": "MyPackage", "repo": "https://..."} for external git packages
 #      External packages are cloned first via install_package(folder), then any
 #      package with a <Folder>/Robot/main.py is checked via @$<Folder>/Robot/is_done
 #      and delegated as an explicit subjob via start_subjob(robot="$<Folder>/Robot", ...).
 # Placeholder background: builder.jpg in the project root
 SETUP_BG_PATH = Path(__file__).absolute().parents[4] / "builder.jpg"
 SETUP_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+LOCAL_PACKAGES_PATH = Path(__file__).resolve().parent / "packages.local.json"
 DYNAMIC_FUNCTIONS_PATH = Path(__file__).absolute().parents[2]
 _FOLDER_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -55,17 +56,32 @@ def _parse_package_entry(entry: object, config_path: Path) -> dict[str, Optional
     return {"folder": folder, "repo": repo}
 
 
-def setup_packages(config_path: Path = SETUP_CONFIG_PATH) -> list[dict[str, Optional[str]]]:
-    """Read the ordered list of packages from Setup/Robot/config.json."""
-    if not config_path.is_file():
-        raise FileNotFoundError(f"Setup config not found: {config_path}")
-    raw = json.loads(config_path.read_text(encoding="utf-8"))
+def _read_packages_file(path: Path) -> list[dict[str, Optional[str]]]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        raise ValueError(f"{config_path} must hold a JSON object")
+        raise ValueError(f"{path} must hold a JSON object")
     packages = raw.get("packages", [])
     if not isinstance(packages, list):
-        raise ValueError(f"{config_path} field 'packages' must be a list")
-    return [_parse_package_entry(entry, config_path) for entry in packages]
+        raise ValueError(f"{path} field 'packages' must be a list")
+    return [_parse_package_entry(entry, path) for entry in packages]
+
+
+def setup_packages(
+    config_path: Path = SETUP_CONFIG_PATH,
+    local_path: Optional[Path] = LOCAL_PACKAGES_PATH,
+) -> list[dict[str, Optional[str]]]:
+    """Read the ordered list of packages from Setup/Robot/config.json plus optional packages.local.json."""
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Setup config not found: {config_path}")
+    entries = _read_packages_file(config_path)
+    if local_path is not None and local_path.is_file():
+        seen = {pkg["folder"] for pkg in entries}
+        for pkg in _read_packages_file(local_path):
+            if pkg["folder"] in seen:
+                raise ValueError(f"{local_path} duplicates package folder {pkg['folder']!r}")
+            seen.add(pkg["folder"])
+            entries.append(pkg)
+    return entries
 
 
 def _repo_slug(url: str) -> str:

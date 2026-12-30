@@ -3,14 +3,6 @@
   "bot": "astrid",
   "mode": "chat",
   "packages": [
-    "Media",
-    {
-      "folder": "Terrain",
-      "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain"
-    },
-    {
-      "folder": "Greenland",
-      "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-greenland"
-    }
+    "Media"
   ]
 }

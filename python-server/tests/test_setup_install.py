@@ -47,16 +47,41 @@ class SetupOnboardingTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
             mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
+            mock.patch.object(setup_robot, "LOCAL_PACKAGES_PATH", Path(tmpdir) / "packages.local.json"),
             mock.patch.object(setup_robot.atlantis, "client_command", new=client_cmd),
         ):
             status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
 
         self.assertIn("[NEXT] test dialog UX", status)
-        self.assertIn("Packages queued after housekeeping: Media, Terrain, Greenland.", status)
+        self.assertIn("Packages queued after housekeeping: Media.", status)
         self.assertIn("Finish housekeeping before starting package setup.", status)
         self.assertNotIn("start_subjob", status)
+        self.assertNotIn("Terrain", status)
+        self.assertNotIn("Greenland", status)
         self.assertFalse(hasattr(setup_robot, "tool_folders"))
         client_cmd.assert_not_awaited()
+
+    def test_setup_packages_appends_optional_local_manifest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_path = Path(tmpdir) / "packages.local.json"
+            # Without local manifest, only base config packages (Media) are queued
+            base_only = setup_robot.setup_packages(local_path=local_path)
+            self.assertEqual([p["folder"] for p in base_only], ["Media"])
+
+            # With installer-dropped packages.local.json, extra packages are appended in order
+            local_path.write_text(
+                json.dumps({
+                    "packages": [
+                        {"folder": "Terrain", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain"},
+                        {"folder": "Greenland", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-greenland"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            combined = setup_robot.setup_packages(local_path=local_path)
+            self.assertEqual([p["folder"] for p in combined], ["Media", "Terrain", "Greenland"])
+            self.assertEqual(combined[1]["repo"], "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain")
+            self.assertEqual(combined[2]["repo"], "https://github.com/ProjectAtlantis-dev/mcp-pkg-greenland")
 
     def test_status_in_progress_delegates_active_package_via_subjob_after_housekeeping(self):
         async def fake_cmd(command, data=None):

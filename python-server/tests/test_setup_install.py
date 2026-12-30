@@ -83,6 +83,43 @@ class SetupOnboardingTests(unittest.TestCase):
             self.assertEqual(combined[1]["repo"], "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain")
             self.assertEqual(combined[2]["repo"], "https://github.com/ProjectAtlantis-dev/mcp-pkg-greenland")
 
+    def test_add_packages_merges_idempotently_and_rejects_conflicting_repo(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_path = Path(tmpdir) / "packages.local.json"
+            pa_packages = [
+                {"folder": "Terrain", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain"},
+                {"folder": "Greenland", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-greenland"},
+            ]
+
+            with mock.patch.object(setup_robot, "LOCAL_PACKAGES_PATH", local_path):
+                first = asyncio.run(setup_robot.add_packages(pa_packages))
+                self.assertEqual(first["added"], ["Terrain", "Greenland"])
+                self.assertEqual(first["skipped"], [])
+                self.assertEqual(first["packages"], ["Media", "Terrain", "Greenland"])
+                self.assertTrue(local_path.is_file())
+
+                # Re-running with same packages (including SSH vs HTTPS equivalent) is a clean no-op
+                second = asyncio.run(setup_robot.add_packages([
+                    "Media",
+                    {"folder": "Terrain", "repo": "git@github.com:ProjectAtlantis-dev/mcp-pkg-terrain.git"},
+                ]))
+                self.assertEqual(second["added"], [])
+                self.assertEqual(second["skipped"], ["Media", "Terrain"])
+                self.assertEqual(second["packages"], ["Media", "Terrain", "Greenland"])
+
+                # Adding another app's package preserves existing ones
+                third = asyncio.run(setup_robot.add_packages([
+                    {"folder": "Voice", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-voice"},
+                ]))
+                self.assertEqual(third["added"], ["Voice"])
+                self.assertEqual(third["packages"], ["Media", "Terrain", "Greenland", "Voice"])
+
+                # Conflicting repo for an existing folder raises instead of clobbering
+                with self.assertRaises(ValueError):
+                    asyncio.run(setup_robot.add_packages([
+                        {"folder": "Terrain", "repo": "https://github.com/someone-else/other-terrain"},
+                    ]))
+
     def test_status_in_progress_delegates_active_package_via_subjob_after_housekeeping(self):
         async def fake_cmd(command, data=None):
             if command == "@$Media/Robot/is_done":
@@ -261,6 +298,101 @@ class SetupOnboardingTests(unittest.TestCase):
 
         self.assertIn("Installed Greenland (bca4100)", msg)
         self.assertIn("mcp-pkg-greenland", msg)
+
+    def test_list_packages_reports_status_and_remote_counts(self):
+        pkgs = [
+            {"folder": "Media", "repo": None},
+            {"folder": "Terrain", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain"},
+            {"folder": "Greenland", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-greenland"},
+        ]
+
+        async def fake_checkout(folder, repo):
+            if folder == "Greenland":
+                return {"installed": False, "path": Path("/fake/Greenland"), "problem": None}
+            return {"installed": True, "path": Path("/fake") / folder, "problem": None}
+
+        async def fake_git(path, *args):
+            if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+                return "main"
+            if args == ("rev-parse", "--short", "HEAD"):
+                return "365fb5b"
+            if args == ("status", "--porcelain"):
+                return ""
+            if args == ("fetch", "origin"):
+                return ""
+            if args == ("rev-list", "--left-right", "--count", "HEAD...@{u}"):
+                return "0\t2"
+            raise AssertionError(f"Unexpected git call: {path}, {args}")
+
+        with (
+            mock.patch.object(setup_tools, "setup_packages", return_value=pkgs),
+            mock.patch.object(setup_tools, "package_checkout_status", side_effect=fake_checkout),
+            mock.patch.object(setup_tools, "has_setup_robot", side_effect=lambda f: f in ("Media", "Terrain")),
+            mock.patch.object(setup_tools, "run_git", side_effect=fake_git),
+        ):
+            items = asyncio.run(setup_tools.list_packages(check_remote=True))
+
+        self.assertEqual([i["folder"] for i in items], ["Media", "Terrain", "Greenland"])
+        self.assertTrue(items[0]["bundled"])
+        self.assertTrue(items[0]["installed"])
+        self.assertEqual(items[1]["branch"], "main")
+        self.assertEqual(items[1]["revision"], "365fb5b")
+        self.assertFalse(items[1]["dirty"])
+        self.assertEqual(items[1]["ahead"], 0)
+        self.assertEqual(items[1]["behind"], 2)
+        self.assertFalse(items[2]["installed"])
+
+    def test_update_package_fast_forwards_and_refuses_dirty_or_bundled(self):
+        pkgs = [
+            {"folder": "Media", "repo": None},
+            {"folder": "Terrain", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain"},
+        ]
+
+        with tempfile.TemporaryDirectory() as dyn_dir:
+            terrain_dir = Path(dyn_dir) / "Terrain"
+            terrain_dir.mkdir(parents=True)
+            req_path = terrain_dir / "requirements.txt"
+            req_path.write_text("numpy==1.0\n", encoding="utf-8")
+
+            revs = iter(["365fb5b", "aaaa111"])
+            dirty_state = {"val": ""}
+
+            async def fake_checkout(folder, repo):
+                return {"installed": True, "path": terrain_dir, "problem": None}
+
+            async def fake_git(path, *args):
+                if args == ("status", "--porcelain"):
+                    return dirty_state["val"]
+                if args == ("rev-parse", "--short", "HEAD"):
+                    return next(revs)
+                if args == ("pull", "--ff-only"):
+                    req_path.write_text("numpy==2.0\n", encoding="utf-8")
+                    return "Updating 365fb5b..aaaa111"
+                raise AssertionError(f"Unexpected git call: {path}, {args}")
+
+            install_req_mock = mock.AsyncMock()
+            with (
+                mock.patch.object(setup_tools, "setup_packages", return_value=pkgs),
+                mock.patch.object(setup_tools, "package_checkout_status", side_effect=fake_checkout),
+                mock.patch.object(setup_tools, "run_git", side_effect=fake_git),
+                mock.patch.object(setup_tools, "_install_requirements", new=install_req_mock),
+            ):
+                with self.assertRaises(ValueError):
+                    asyncio.run(setup_tools.update_package("Media"))
+                with self.assertRaises(ValueError):
+                    asyncio.run(setup_tools.update_package("Unknown"))
+
+                dirty_state["val"] = " M Robot/main.py"
+                with self.assertRaises(RuntimeError) as ctx:
+                    asyncio.run(setup_tools.update_package("Terrain"))
+                self.assertIn("uncommitted changes", str(ctx.exception))
+
+                dirty_state["val"] = ""
+                msg = asyncio.run(setup_tools.update_package("Terrain"))
+
+            self.assertIn("Updated Terrain (365fb5b -> aaaa111)", msg)
+            self.assertIn("requirements.txt", msg)
+            install_req_mock.assert_awaited_once_with(req_path)
 
     def test_dialog_ux_yes_records_check_per_game(self):
         modal_mock = mock.AsyncMock(return_value=True)

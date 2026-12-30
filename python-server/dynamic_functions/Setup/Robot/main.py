@@ -3,7 +3,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import atlantis
 
@@ -67,18 +67,20 @@ def _read_packages_file(path: Path) -> list[dict[str, Optional[str]]]:
 
 
 def setup_packages(
-    config_path: Path = SETUP_CONFIG_PATH,
-    local_path: Optional[Path] = LOCAL_PACKAGES_PATH,
+    config_path: Optional[Path] = None,
+    local_path: Optional[Path] = None,
 ) -> list[dict[str, Optional[str]]]:
     """Read the ordered list of packages from Setup/Robot/config.json plus optional packages.local.json."""
-    if not config_path.is_file():
-        raise FileNotFoundError(f"Setup config not found: {config_path}")
-    entries = _read_packages_file(config_path)
-    if local_path is not None and local_path.is_file():
+    resolved_config = SETUP_CONFIG_PATH if config_path is None else config_path
+    resolved_local = LOCAL_PACKAGES_PATH if local_path is None else local_path
+    if not resolved_config.is_file():
+        raise FileNotFoundError(f"Setup config not found: {resolved_config}")
+    entries = _read_packages_file(resolved_config)
+    if resolved_local.is_file():
         seen = {pkg["folder"] for pkg in entries}
-        for pkg in _read_packages_file(local_path):
+        for pkg in _read_packages_file(resolved_local):
             if pkg["folder"] in seen:
-                raise ValueError(f"{local_path} duplicates package folder {pkg['folder']!r}")
+                raise ValueError(f"{resolved_local} duplicates package folder {pkg['folder']!r}")
             seen.add(pkg["folder"])
             entries.append(pkg)
     return entries
@@ -145,6 +147,88 @@ async def package_checkout_status(folder: str, repo: Optional[str]) -> dict:
 def has_setup_robot(folder: str) -> bool:
     """Whether `dynamic_functions/<folder>/Robot/main.py` exists to run package setup."""
     return (DYNAMIC_FUNCTIONS_PATH / folder / "Robot" / "main.py").is_file()
+
+
+def _write_packages_file(path: Path, entries: list[dict[str, Optional[str]]]) -> None:
+    serialized = [
+        {"folder": pkg["folder"], "repo": pkg["repo"]} if pkg["repo"] is not None else pkg["folder"]
+        for pkg in entries
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"packages": serialized}, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def merge_packages(
+    packages: list[Any],
+    *,
+    config_path: Optional[Path] = None,
+    local_path: Optional[Path] = None,
+) -> dict[str, list[str]]:
+    """Idempotently merge `packages` into `packages.local.json`.
+
+    - Skips entries already registered in config.json or packages.local.json with the same repo.
+    - Raises ValueError if a folder is already registered with a different repo.
+    """
+    if not isinstance(packages, list):
+        raise ValueError(f"packages must be a list, got {type(packages).__name__}")
+    resolved_config = SETUP_CONFIG_PATH if config_path is None else config_path
+    resolved_local = LOCAL_PACKAGES_PATH if local_path is None else local_path
+    if not resolved_config.is_file():
+        raise FileNotFoundError(f"Setup config not found: {resolved_config}")
+
+    base_entries = _read_packages_file(resolved_config)
+    local_entries = _read_packages_file(resolved_local) if resolved_local.is_file() else []
+    existing: dict[str, Optional[str]] = {}
+    for pkg in base_entries + local_entries:
+        existing[pkg["folder"]] = pkg["repo"]
+
+    added: list[str] = []
+    skipped: list[str] = []
+    for raw_entry in packages:
+        pkg = _parse_package_entry(raw_entry, resolved_local)
+        folder = pkg["folder"]
+        repo = pkg["repo"]
+        if folder in existing:
+            existing_repo = existing[folder]
+            same_repo = (
+                existing_repo == repo
+                or (
+                    existing_repo is not None
+                    and repo is not None
+                    and _repo_slug(existing_repo) == _repo_slug(repo)
+                )
+            )
+            if not same_repo:
+                raise ValueError(
+                    f"Package {folder!r} is already registered with repo {existing_repo!r}, "
+                    f"cannot replace with {repo!r}"
+                )
+            skipped.append(folder)
+            continue
+        existing[folder] = repo
+        local_entries.append(pkg)
+        added.append(folder)
+
+    if added:
+        _write_packages_file(resolved_local, local_entries)
+
+    return {
+        "added": added,
+        "skipped": skipped,
+        "packages": [pkg["folder"] for pkg in base_entries + local_entries],
+    }
+
+
+@visible
+async def add_packages(packages: list[Any]):
+    """
+    Register one or more packages with Setup (idempotent merge into packages.local.json).
+    Each entry may be a folder name string or {"folder": "<Name>", "repo": "<git-url>"}.
+    """
+    logger.info("Executing Setup add_packages...")
+    return merge_packages(packages)
 
 
 @visible

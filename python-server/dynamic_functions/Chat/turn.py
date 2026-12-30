@@ -273,6 +273,14 @@ def _read_visitors(game_name: str, game_key: str) -> Dict[str, Any]:
     return visitors
 
 
+def _record_visitor(game_name: str, game_key: str) -> None:
+    """Persist that the bot has spoken to the current caller in this game."""
+    username = _caller_username()
+    visitors = _read_visitors(game_name, game_key)
+    visitors[username] = {"lastSeen": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    _write_json(_visitors_path(game_name, game_key), visitors)
+
+
 async def _user_terminal() -> Tuple[str, str, str]:
     """(command prefix, current folder, how the user types) from the caller's
     shell env: when ui.terminalMode is not True, they type in the chat window
@@ -322,7 +330,8 @@ async def _robot_status(
         raise TypeError(f"{status_tool} must return a string, got {type(status).__name__}")
 
     if _game_knows_caller_name(game_name):
-        if username in _read_visitors(game_name, game_key):
+        in_subjob = active_subjob(game_name, game_key, bot_sid) is not None
+        if in_subjob or username in _read_visitors(game_name, game_key):
             seen = f"You have already met {username} in this game; carry on from where you are."
         else:
             seen = f"You have not met {username}; introduce yourself."
@@ -349,10 +358,7 @@ async def _robot_after_turn(game_name: str, game_key: str, robot: Optional[str])
     user in this game, then run the Robot's record_turn if it has one."""
     if robot is None:
         return
-    username = _caller_username()
-    visitors = _read_visitors(game_name, game_key)
-    visitors[username] = {"lastSeen": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    _write_json(_visitors_path(game_name, game_key), visitors)
+    _record_visitor(game_name, game_key)
 
     if not await _robot_has(robot, _ROBOT_AFTER_TURN_TOOL):
         return
@@ -1090,6 +1096,12 @@ async def run_turn(
             await _close_streams(stream_talk_id, stream_think_id)
             stream_talk_id = None
             stream_think_id = None
+
+            # If the bot already spoke to the user in this round, record the visitor
+            # immediately so subsequent rounds (or subjobs started in the same turn)
+            # do not tell the bot to introduce itself a second time.
+            if accumulated_text and robot is not None:
+                _record_visitor(game_name, game_key)
 
             # Record assistant tool calls
             transcript.append({

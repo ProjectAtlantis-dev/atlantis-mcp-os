@@ -1,6 +1,9 @@
+import asyncio
 import json
 import logging
+import re
 from pathlib import Path
+from typing import Optional
 
 import atlantis
 
@@ -15,26 +18,117 @@ logger = logging.getLogger("dynamic_function")
 #
 # Setup is the server's Package Manager. It walks onboarding in order:
 #   1. Internal housekeeping (Setup/main.py: remote connection, dialog UX)
-#   2. Each app folder listed in Setup/Robot/config.json "packages" (e.g. ["Media"])
-#      checked via @$<Folder>/Robot/is_done and delegated as an explicit subjob
-#      via start_subjob(robot="$<Folder>/Robot", handoff=...).
+#   2. Each package entry listed in Setup/Robot/config.json "packages":
+#      - string (e.g. "Media") for bundled packages
+#      - {"folder": "Terrain", "repo": "https://..."} for external git packages
+#      External packages are cloned first via install_package(folder), then any
+#      package with a <Folder>/Robot/main.py is checked via @$<Folder>/Robot/is_done
+#      and delegated as an explicit subjob via start_subjob(robot="$<Folder>/Robot", ...).
 # Placeholder background: builder.jpg in the project root
 SETUP_BG_PATH = Path(__file__).absolute().parents[4] / "builder.jpg"
 SETUP_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 DYNAMIC_FUNCTIONS_PATH = Path(__file__).absolute().parents[2]
+_FOLDER_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def setup_packages(config_path: Path = SETUP_CONFIG_PATH) -> list[str]:
-    """Read the ordered list of package folders from Setup/Robot/config.json."""
+def _parse_package_entry(entry: object, config_path: Path) -> dict[str, Optional[str]]:
+    if isinstance(entry, str):
+        folder = entry.strip()
+        repo: Optional[str] = None
+    elif isinstance(entry, dict):
+        raw_folder = entry.get("folder")
+        raw_repo = entry.get("repo")
+        if not isinstance(raw_folder, str) or not raw_folder.strip():
+            raise ValueError(f"{config_path} package entry must have a non-empty string 'folder'")
+        if raw_repo is not None and (not isinstance(raw_repo, str) or not raw_repo.strip()):
+            raise ValueError(f"{config_path} package entry 'repo' must be a non-empty string when set")
+        folder = raw_folder.strip()
+        repo = raw_repo.strip() if isinstance(raw_repo, str) else None
+    else:
+        raise ValueError(
+            f"{config_path} field 'packages' entries must be folder strings or "
+            f"{{'folder', 'repo'}} objects, got {type(entry).__name__}"
+        )
+
+    if not _FOLDER_NAME_RE.fullmatch(folder):
+        raise ValueError(f"{config_path} invalid package folder name: {folder!r}")
+    return {"folder": folder, "repo": repo}
+
+
+def setup_packages(config_path: Path = SETUP_CONFIG_PATH) -> list[dict[str, Optional[str]]]:
+    """Read the ordered list of packages from Setup/Robot/config.json."""
     if not config_path.is_file():
         raise FileNotFoundError(f"Setup config not found: {config_path}")
     raw = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"{config_path} must hold a JSON object")
     packages = raw.get("packages", [])
-    if not isinstance(packages, list) or not all(isinstance(p, str) and p.strip() for p in packages):
-        raise ValueError(f"{config_path} field 'packages' must be a list of non-empty folder names")
-    return [p.strip() for p in packages]
+    if not isinstance(packages, list):
+        raise ValueError(f"{config_path} field 'packages' must be a list")
+    return [_parse_package_entry(entry, config_path) for entry in packages]
+
+
+def _repo_slug(url: str) -> str:
+    """Normalize https://github.com/Owner/repo(.git) and git@github.com:Owner/repo(.git)."""
+    slug = url.strip().removesuffix("/").removesuffix(".git")
+    slug = slug.split("github.com", 1)[-1].lstrip(":/")
+    return slug.lower()
+
+
+async def run_git(path: Optional[Path], *args: str) -> str:
+    cmd = ["git", "-C", str(path), *args] if path is not None else ["git", *args]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        where = f" in {path}" if path is not None else ""
+        raise RuntimeError(
+            f"git {' '.join(args)} failed{where} (exit {proc.returncode}): {err.decode().strip()}"
+        )
+    return out.decode().strip()
+
+
+async def package_checkout_status(folder: str, repo: Optional[str]) -> dict:
+    """Check whether `dynamic_functions/<folder>` is present (and matches `repo` if external)."""
+    path = DYNAMIC_FUNCTIONS_PATH / folder
+    exists = path.is_dir()
+    if not exists:
+        if repo is None:
+            return {
+                "installed": False,
+                "path": path,
+                "problem": f"Bundled package folder {path} does not exist.",
+            }
+        return {"installed": False, "path": path, "problem": None}
+
+    if repo is None:
+        return {"installed": True, "path": path, "problem": None}
+
+    if not (path / ".git").exists():
+        return {
+            "installed": False,
+            "path": path,
+            "problem": f"{path} exists but is not a git checkout of {repo}.",
+        }
+
+    remotes = await run_git(path, "remote", "-v")
+    urls = sorted({line.split()[1] for line in remotes.splitlines() if len(line.split()) > 1})
+    if not any(_repo_slug(url) == _repo_slug(repo) for url in urls):
+        found = ", ".join(urls) or "no git remote"
+        return {
+            "installed": False,
+            "path": path,
+            "problem": f"{path} points to {found}, not {repo}.",
+        }
+    return {"installed": True, "path": path, "problem": None}
+
+
+def has_setup_robot(folder: str) -> bool:
+    """Whether `dynamic_functions/<folder>/Robot/main.py` exists to run package setup."""
+    return (DYNAMIC_FUNCTIONS_PATH / folder / "Robot" / "main.py").is_file()
 
 
 @visible
@@ -68,7 +162,7 @@ async def on_exit():
 async def get_status(command_prefix: str, current_folder: str):
     """
     Setup status for the current user: internal housekeeping first, then each
-    package folder listed in Setup/Robot/config.json ("packages") in order.
+    package listed in Setup/Robot/config.json ("packages") in order.
     Chat runs this before every bot round; it only reads.
     """
     logger.info("Executing Setup get_status...")
@@ -78,6 +172,7 @@ async def get_status(command_prefix: str, current_folder: str):
     steps = await check_steps()
     current = next((number for number, step in enumerate(steps, 1) if not step["done"]), None)
     packages = setup_packages()
+    package_names = [pkg["folder"] for pkg in packages]
 
     lines = [
         "Setup manages this machine's onboarding in order: housekeeping first, then each package folder.",
@@ -96,8 +191,8 @@ async def get_status(command_prefix: str, current_folder: str):
 
     if current is not None:
         lines.append(f"Next (housekeeping step {current}): {steps[current - 1]['fix']}")
-        if packages:
-            lines += ["", f"Packages queued after housekeeping: {', '.join(packages)}."]
+        if package_names:
+            lines += ["", f"Packages queued after housekeeping: {', '.join(package_names)}."]
         lines += [
             "",
             "Work on one Next at a time. Finish housekeeping before starting package setup.",
@@ -113,37 +208,89 @@ async def get_status(command_prefix: str, current_folder: str):
         ]
         return "\n".join(lines)
 
-    done_flags = [await _robot_is_done(f"${folder}/Robot") for folder in packages]
-    active_index = next((idx for idx, done in enumerate(done_flags) if not done), None)
+    statuses = []
+    for pkg in packages:
+        folder = pkg["folder"]
+        repo = pkg["repo"]
+        checkout = await package_checkout_status(folder, repo)
+        if not checkout["installed"]:
+            statuses.append({
+                "folder": folder,
+                "repo": repo,
+                "done": False,
+                "action": "problem" if checkout["problem"] else "install",
+                "problem": checkout["problem"],
+                "path": checkout["path"],
+            })
+        elif has_setup_robot(folder):
+            done = await _robot_is_done(f"${folder}/Robot")
+            statuses.append({
+                "folder": folder,
+                "repo": repo,
+                "done": done,
+                "action": None if done else "subjob",
+                "problem": None,
+                "path": checkout["path"],
+            })
+        else:
+            statuses.append({
+                "folder": folder,
+                "repo": repo,
+                "done": True,
+                "action": None,
+                "problem": None,
+                "path": checkout["path"],
+            })
+
+    active_index = next((idx for idx, st in enumerate(statuses) if not st["done"]), None)
 
     lines += ["", f"Packages to set up ({len(packages)}):"]
-    for idx, (folder, done) in enumerate(zip(packages, done_flags), 1):
-        if done:
+    for idx, st in enumerate(statuses, 1):
+        if st["done"]:
             label = "done"
         elif idx - 1 == active_index:
             label = "NEXT"
         else:
             label = "queued"
-        lines.append(f"{idx}. [{label}] {folder}")
+        lines.append(f"{idx}. [{label}] {st['folder']}")
 
     if active_index is not None:
-        active_folder = packages[active_index]
-        active_robot = f"${active_folder}/Robot"
-        lines += [
-            "",
-            (
-                f"Next (package {active_folder}): call start_subjob("
-                f"robot={active_robot!r}, "
-                f"handoff='Setup housekeeping is complete; now setting up {active_folder}.') "
-                f"to switch into {active_folder}'s Robot context and install it."
-            ),
-            f"Work on one Next at a time. Finish {active_folder} before moving on.",
-        ]
+        active = statuses[active_index]
+        active_folder = active["folder"]
+        if active["action"] == "problem":
+            lines += [
+                "",
+                (
+                    f"Next (package {active_folder}): {active['problem']} "
+                    f"Do not overwrite that folder; tell the user what you found and escalate."
+                ),
+            ]
+        elif active["action"] == "install":
+            lines += [
+                "",
+                (
+                    f"Next (package {active_folder}): {active['path']} is not installed yet. "
+                    f"Call install_package(folder={active_folder!r}) to clone {active['repo']} into it."
+                ),
+                f"Work on one Next at a time. Finish {active_folder} before moving on.",
+            ]
+        else:
+            active_robot = f"${active_folder}/Robot"
+            lines += [
+                "",
+                (
+                    f"Next (package {active_folder}): call start_subjob("
+                    f"robot={active_robot!r}, "
+                    f"handoff='Setup housekeeping is complete; now setting up {active_folder}.') "
+                    f"to switch into {active_folder}'s Robot context and install it."
+                ),
+                f"Work on one Next at a time. Finish {active_folder} before moving on.",
+            ]
         return "\n".join(lines)
 
     lines += [
         "",
-        f"All setup steps are done. Tell the user their server and packages ({', '.join(packages)}) are ready to use.",
+        f"All setup steps are done. Tell the user their server and packages ({', '.join(package_names)}) are ready to use.",
     ]
     return "\n".join(lines)
 

@@ -52,11 +52,9 @@ class SetupOnboardingTests(unittest.TestCase):
             status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
 
         self.assertIn("[NEXT] test dialog UX", status)
-        self.assertIn("Packages queued after housekeeping: Media.", status)
+        self.assertIn("Packages queued after housekeeping: Media, Terrain, Greenland.", status)
         self.assertIn("Finish housekeeping before starting package setup.", status)
         self.assertNotIn("start_subjob", status)
-        self.assertNotIn("Terrain", status)
-        self.assertNotIn("terrain", status)
         self.assertFalse(hasattr(setup_robot, "tool_folders"))
         client_cmd.assert_not_awaited()
 
@@ -64,12 +62,15 @@ class SetupOnboardingTests(unittest.TestCase):
         async def fake_cmd(command, data=None):
             if command == "@$Media/Robot/is_done":
                 return False
+            if command == "@$Terrain/Robot/is_done":
+                return False
             raise AssertionError(f"Unexpected command: {command}")
 
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
             mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
+            mock.patch.object(setup_robot, "setup_packages", return_value=[{"folder": "Media", "repo": None}]),
             mock.patch.object(setup_robot.atlantis, "client_command", side_effect=fake_cmd),
         ):
             setup_main.record_dialog_check()
@@ -90,11 +91,21 @@ class SetupOnboardingTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as tmpdir,
+            tempfile.TemporaryDirectory() as dyn_dir,
             mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
             mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
-            mock.patch.object(setup_robot, "setup_packages", return_value=["Media", "Voice"]),
+            mock.patch.object(setup_robot, "DYNAMIC_FUNCTIONS_PATH", Path(dyn_dir)),
+            mock.patch.object(
+                setup_robot,
+                "setup_packages",
+                return_value=[{"folder": "Media", "repo": None}, {"folder": "Voice", "repo": None}],
+            ),
             mock.patch.object(setup_robot.atlantis, "client_command", side_effect=fake_cmd),
         ):
+            for name in ("Media", "Voice"):
+                robot = Path(dyn_dir) / name / "Robot"
+                robot.mkdir(parents=True)
+                (robot / "main.py").write_text("# stub\n", encoding="utf-8")
             setup_main.record_dialog_check()
             status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
 
@@ -114,6 +125,7 @@ class SetupOnboardingTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
             mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
+            mock.patch.object(setup_robot, "setup_packages", return_value=[{"folder": "Media", "repo": None}]),
             mock.patch.object(setup_robot.atlantis, "client_command", side_effect=fake_cmd),
         ):
             setup_main.record_dialog_check()
@@ -122,9 +134,108 @@ class SetupOnboardingTests(unittest.TestCase):
         self.assertIn("1. [done] Media", status)
         self.assertIn("All setup steps are done.", status)
         self.assertNotIn("start_subjob", status)
-        self.assertNotIn("Terrain", status)
-        self.assertNotIn("terrain", status)
         self.assertNotIn("[NEXT]", status)
+
+    def test_status_prompts_install_package_for_missing_external_repos(self):
+        async def fake_cmd(command, data=None):
+            if command == "@$Media/Robot/is_done":
+                return True
+            raise AssertionError(f"Unexpected command: {command}")
+
+        pkgs = [
+            {"folder": "Media", "repo": None},
+            {"folder": "Terrain", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain"},
+            {"folder": "Greenland", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-greenland"},
+        ]
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            tempfile.TemporaryDirectory() as dyn_dir,
+            mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
+            mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
+            mock.patch.object(setup_robot, "DYNAMIC_FUNCTIONS_PATH", Path(dyn_dir)),
+            mock.patch.object(setup_robot, "setup_packages", return_value=pkgs),
+            mock.patch.object(setup_robot.atlantis, "client_command", side_effect=fake_cmd),
+        ):
+            media_robot_dir = Path(dyn_dir) / "Media" / "Robot"
+            media_robot_dir.mkdir(parents=True)
+            (media_robot_dir / "main.py").write_text("# stub\n", encoding="utf-8")
+            setup_main.record_dialog_check()
+            status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
+
+        self.assertIn("1. [done] Media", status)
+        self.assertIn("2. [NEXT] Terrain", status)
+        self.assertIn("3. [queued] Greenland", status)
+        self.assertIn("install_package(folder='Terrain')", status)
+
+    def test_status_marks_cloned_package_without_robot_done(self):
+        async def fake_cmd(command, data=None):
+            if command == "@$Media/Robot/is_done":
+                return True
+            if command == "@$Terrain/Robot/is_done":
+                return True
+            raise AssertionError(f"Unexpected command: {command}")
+
+        async def fake_checkout(folder, repo):
+            return {"installed": True, "path": Path("/fake") / folder, "problem": None}
+
+        pkgs = [
+            {"folder": "Media", "repo": None},
+            {"folder": "Terrain", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain"},
+            {"folder": "Greenland", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-greenland"},
+        ]
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            tempfile.TemporaryDirectory() as dyn_dir,
+            mock.patch.object(setup_main, "SETUP_DATA_PATH", Path(tmpdir)),
+            mock.patch.object(setup_main.atlantis, "get_game_uuid", return_value="setup-game-1"),
+            mock.patch.object(setup_robot, "DYNAMIC_FUNCTIONS_PATH", Path(dyn_dir)),
+            mock.patch.object(setup_robot, "setup_packages", return_value=pkgs),
+            mock.patch.object(setup_robot, "package_checkout_status", side_effect=fake_checkout),
+            mock.patch.object(setup_robot.atlantis, "client_command", side_effect=fake_cmd),
+        ):
+            for name in ("Media", "Terrain"):
+                rdir = Path(dyn_dir) / name / "Robot"
+                rdir.mkdir(parents=True)
+                (rdir / "main.py").write_text("# stub\n", encoding="utf-8")
+            (Path(dyn_dir) / "Greenland").mkdir(parents=True)
+            setup_main.record_dialog_check()
+            status = asyncio.run(setup_robot.get_status("", "/alice/myServer/Setup"))
+
+        self.assertIn("1. [done] Media", status)
+        self.assertIn("2. [done] Terrain", status)
+        self.assertIn("3. [done] Greenland", status)
+        self.assertIn("All setup steps are done.", status)
+
+    def test_install_package_clones_configured_repo_and_rejects_unknown(self):
+        pkgs = [
+            {"folder": "Media", "repo": None},
+            {"folder": "Greenland", "repo": "https://github.com/ProjectAtlantis-dev/mcp-pkg-greenland"},
+        ]
+
+        async def fake_git(path, *args):
+            if args and args[0] == "clone":
+                target = Path(args[2])
+                target.mkdir(parents=True)
+                (target / ".git").mkdir()
+                return ""
+            if args == ("rev-parse", "--short", "HEAD"):
+                return "bca4100"
+            raise AssertionError(f"Unexpected git call: {path}, {args}")
+
+        with (
+            tempfile.TemporaryDirectory() as dyn_dir,
+            mock.patch.object(setup_tools, "DYNAMIC_FUNCTIONS_PATH", Path(dyn_dir)),
+            mock.patch.object(setup_tools, "setup_packages", return_value=pkgs),
+            mock.patch.object(setup_tools, "run_git", side_effect=fake_git),
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(setup_tools.install_package("UnknownPkg"))
+            with self.assertRaises(ValueError):
+                asyncio.run(setup_tools.install_package("Media"))
+            msg = asyncio.run(setup_tools.install_package("Greenland"))
+
+        self.assertIn("Installed Greenland (bca4100)", msg)
+        self.assertIn("mcp-pkg-greenland", msg)
 
     def test_dialog_ux_yes_records_check_per_game(self):
         modal_mock = mock.AsyncMock(return_value=True)

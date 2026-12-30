@@ -159,6 +159,34 @@ def _optional_paths_field(raw: Dict[str, Any], label: str) -> List[str]:
     return _optional_string_list_field(raw, "paths", label)
 
 
+def _optional_packages_field(raw: Dict[str, Any], label: str) -> List[Any]:
+    if "packages" not in raw or raw["packages"] is None:
+        return []
+    values = raw["packages"]
+    if not isinstance(values, list):
+        raise ValueError(f"{label} field 'packages' must be a list")
+    normalized: List[Any] = []
+    for entry in values:
+        if isinstance(entry, str) and entry.strip():
+            normalized.append(entry.strip())
+        elif isinstance(entry, dict):
+            folder = entry.get("folder")
+            repo = entry.get("repo")
+            if not isinstance(folder, str) or not folder.strip():
+                raise ValueError(f"{label} field 'packages' object entries must have a non-empty string 'folder'")
+            if repo is not None and (not isinstance(repo, str) or not repo.strip()):
+                raise ValueError(f"{label} field 'packages' entry 'repo' must be a non-empty string when set")
+            item: Dict[str, str] = {"folder": folder.strip()}
+            if isinstance(repo, str):
+                item["repo"] = repo.strip()
+            normalized.append(item)
+        else:
+            raise ValueError(
+                f"{label} field 'packages' entries must be non-empty strings or {{'folder', 'repo'}} objects"
+            )
+    return normalized
+
+
 def _validate_zone_config(raw: Any, label: str, *, default_scene: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise TypeError(f"{label} must be a JSON object, got {type(raw).__name__}")
@@ -188,7 +216,7 @@ def _validate_zone_config(raw: Any, label: str, *, default_scene: Optional[str] 
         "mode": mode,
         "ownerSlot": _optional_string_field(raw, "ownerSlot", DEFAULT_OWNER_SLOT, label),
         "paths": _optional_paths_field(raw, label),
-        "packages": _optional_string_list_field(raw, "packages", label),
+        "packages": _optional_packages_field(raw, label),
         "allowSubjobs": _optional_bool_field(raw, "allowSubjobs", False, label),
         "knowsCallerName": _optional_bool_field(raw, "knowsCallerName", True, label),
         "seesTerminalCommands": _optional_bool_field(raw, "seesTerminalCommands", True, label),

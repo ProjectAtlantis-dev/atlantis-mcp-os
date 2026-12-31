@@ -449,7 +449,7 @@ class DynamicConfigEventHandler(FileSystemEventHandler):
             # --- Existing Tool List Cache Clearing & Notification ---
             # This still runs regardless of whether it was a function or server config change
             logger.info(f"🧹 Clearing tool list cache on server due to file change in {os.path.basename(file_path)}.")
-            #self.mcp_server._cached_tools = None
+            self.mcp_server._cached_tools = None
             self.mcp_server._last_functions_dir_mtime = None # Reset functions mtime to force reload
             self.mcp_server._last_servers_dir_mtime = None   # Reset servers mtime to force reload
             # Notify clients
@@ -537,6 +537,7 @@ class DynamicAdditionServer(Server):
         self._last_functions_dir_mtime: float = 0.0 # Timestamp for cache invalidation
         self._last_servers_dir_mtime: float = 0.0 # Timestamp for dynamic servers cache invalidation
         self._last_active_server_keys: Optional[set] = None # Store active server keys for cache invalidation
+        self._last_function_keys: Optional[frozenset] = None # Loaded dynamic function keys for cache invalidation
         self._server_configs: Dict[str, Optional[str]] = {} # Store server configurations (JSON strings)
 
         # Track function visibility overrides (can show/hide any function)
@@ -1267,9 +1268,15 @@ class DynamicAdditionServer(Server):
             running_servers = await self.server_manager.get_running_servers()
             current_active_keys = set(running_servers)
             servers_changed = current_active_keys != self._last_active_server_keys
+            current_function_keys = frozenset(
+                (app_name, func_name)
+                for app_name, funcs in self.function_manager._function_metadata_by_app.items()
+                for func_name in funcs
+            )
+            functions_changed = current_function_keys != self._last_function_keys
 
             # Use current_active_keys here too
-            if not dirs_changed and not servers_changed and self._cached_tools is not None:
+            if not dirs_changed and not servers_changed and not functions_changed and self._cached_tools is not None:
                 logger.info(f"⚡️ USING CACHED TOOL LIST (Dirs unchanged - func mtime: {current_mtime}, server mtime: {server_mtime}; Active Servers unchanged: {self._last_active_server_keys})")
                 return list(self._cached_tools)
             # Log reason for regeneration
@@ -1278,6 +1285,8 @@ class DynamicAdditionServer(Server):
                 reason.append(f"Dirs changed (func mtime: {current_mtime} vs {self._last_functions_dir_mtime}, server mtime: {server_mtime} vs {self._last_servers_dir_mtime})")
             if servers_changed:
                 reason.append(f"Active servers changed ({running_servers} vs {self._last_active_server_keys})")
+            if functions_changed:
+                reason.append(f"Loaded dynamic functions changed ({len(current_function_keys)} vs {len(self._last_function_keys or ())})")
             if self._cached_tools is None:
                  reason.append("Cache empty")
             logger.info(f"🔄 Cache invalid ({', '.join(reason)}). REGENERATING TOOL LIST")
@@ -2120,6 +2129,11 @@ class DynamicAdditionServer(Server):
         self._last_servers_dir_mtime = server_mtime
         # First identify running vs. non-running servers using proper accessor
         self._last_active_server_keys = set(await self.server_manager.get_running_servers()) # Store active server keys
+        self._last_function_keys = frozenset(
+            (app_name, func_name)
+            for app_name, funcs in self.function_manager._function_metadata_by_app.items()
+            for func_name in funcs
+        )
 
         return tools_list
 

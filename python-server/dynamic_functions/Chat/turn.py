@@ -14,6 +14,12 @@ from openai.types.chat import ChatCompletionFunctionToolParam
 from pathlib import Path
 from typing import Callable, List, Dict, Any, Optional, Tuple, cast
 
+from .background_review import (
+    cancel_background_review,
+    load_memory,
+    maybe_spawn_background_review,
+    memory_context_system_message,
+)
 from .bot import load_bot, render_bot_prompt
 from .common import _read_json, _write_json, is_zone_app, silent_command, silently
 from .retained import MAX_RETAINED_TOOLS, RetainedToolT, RetainedTools
@@ -822,6 +828,12 @@ async def run_turn(
 
     cfg = load_bot(game_name, game_key, bot_sid)
     explicit_system_prompt = system_prompt
+    user_sid = _caller_username()
+    game_dir = require_membership(game_name, game_key)
+
+    # Foreground priority: cancel any in-flight background review for this
+    # (game, bot, user) before starting a live turn.
+    await cancel_background_review(game_name, game_key, bot_sid, user_sid)
 
     api_key_env = cfg["apiKeyEnv"]
     api_key = _chat_env(api_key_env) if api_key_env else ""
@@ -852,6 +864,8 @@ async def run_turn(
     base_robot = _game_robot(game_name)
     robot = base_robot
     prev_frame_key: Optional[Tuple[Optional[str], Optional[str]]] = None
+    last_api_messages: List[Dict[str, Any]] = []
+    last_openai_tools: List[OpenAITool] = []
 
     effective_overrides: Dict[str, Dict[str, Any]] = dict(tool_argument_overrides or {})
     subjob_bound_args = {
@@ -931,11 +945,18 @@ async def run_turn(
                 allow_finish_subjob=(frame is not None),
             )
             completed_note = completed_subjobs_system_message(completed)
-            status_messages = [m for m in (completed_note, status_message, found_note) if m]
+            memory_note = memory_context_system_message(
+                load_memory(game_name, game_key, bot_sid, user_sid, game_dir=game_dir)
+            )
+            status_messages = [
+                m for m in (completed_note, memory_note, status_message, found_note) if m
+            ]
 
             api_messages: List[Dict[str, Any]] = [
                 {'role': 'system', 'content': round_system_prompt}
             ] + status_messages + transcript
+            last_api_messages = api_messages
+            last_openai_tools = openai_tools
 
             logger.info(f"Sending to {model}: {len(api_messages)} messages, {len(openai_tools)} tools")
             await silently(atlantis.client_log(
@@ -1244,6 +1265,20 @@ async def run_turn(
     # Only a turn that actually said something counts as the bot having been there
     if accumulated_text:
         await _robot_after_turn(game_name, game_key, robot)
+        review_snapshot = list(last_api_messages) + [
+            {"role": "assistant", "content": accumulated_text}
+        ]
+        maybe_spawn_background_review(
+            game_name=game_name,
+            game_key=game_key,
+            game_dir=game_dir,
+            bot_sid=bot_sid,
+            user_sid=user_sid,
+            cfg=cfg,
+            api_key=api_key,
+            api_messages_snapshot=review_snapshot,
+            openai_tools_snapshot=cast(List[Dict[str, Any]], last_openai_tools),
+        )
 
     await silently(atlantis.client_log(
         f"run_turn done: bot_sid={bot_sid!r} chars={len(accumulated_text or '')}"

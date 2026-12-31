@@ -3,7 +3,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TypedDict
 
 import atlantis
 
@@ -32,7 +32,12 @@ DYNAMIC_FUNCTIONS_PATH = Path(__file__).absolute().parents[2]
 _FOLDER_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def _parse_package_entry(entry: object, config_path: Path) -> dict[str, Optional[str]]:
+class PackageEntry(TypedDict):
+    folder: str
+    repo: Optional[str]
+
+
+def _parse_package_entry(entry: object, config_path: Path) -> PackageEntry:
     if isinstance(entry, str):
         folder = entry.strip()
         repo: Optional[str] = None
@@ -56,7 +61,7 @@ def _parse_package_entry(entry: object, config_path: Path) -> dict[str, Optional
     return {"folder": folder, "repo": repo}
 
 
-def _read_packages_file(path: Path) -> list[dict[str, Optional[str]]]:
+def _read_packages_file(path: Path) -> list[PackageEntry]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"{path} must hold a JSON object")
@@ -69,7 +74,7 @@ def _read_packages_file(path: Path) -> list[dict[str, Optional[str]]]:
 def setup_packages(
     config_path: Optional[Path] = None,
     local_path: Optional[Path] = None,
-) -> list[dict[str, Optional[str]]]:
+) -> list[PackageEntry]:
     """Read the ordered list of packages from Setup/Robot/config.json plus optional packages.local.json."""
     resolved_config = SETUP_CONFIG_PATH if config_path is None else config_path
     resolved_local = LOCAL_PACKAGES_PATH if local_path is None else local_path
@@ -149,7 +154,7 @@ def has_setup_robot(folder: str) -> bool:
     return (DYNAMIC_FUNCTIONS_PATH / folder / "Robot" / "main.py").is_file()
 
 
-def _write_packages_file(path: Path, entries: list[dict[str, Optional[str]]]) -> None:
+def _write_packages_file(path: Path, entries: list[PackageEntry]) -> None:
     serialized = [
         {"folder": pkg["folder"], "repo": pkg["repo"]} if pkg["repo"] is not None else pkg["folder"]
         for pkg in entries
@@ -304,7 +309,12 @@ async def get_status(command_prefix: str, current_folder: str):
     if not packages:
         lines += [
             "",
-            "All setup steps are done. Tell the user their server is ready to use.",
+            (
+                "All setup steps are done. Tell the user their server is ready, explain that "
+                "you are the installer and package manager so they can come back to Setup anytime "
+                "to install, inspect, or update packages, and send them over to Demo to meet "
+                "Taffy for a tour."
+            ),
         ]
         return "\n".join(lines)
 
@@ -390,7 +400,12 @@ async def get_status(command_prefix: str, current_folder: str):
 
     lines += [
         "",
-        f"All setup steps are done. Tell the user their server and packages ({', '.join(package_names)}) are ready to use.",
+        (
+            f"All setup steps are done. Tell the user their server and packages "
+            f"({', '.join(package_names)}) are ready, explain that you are the installer and "
+            f"package manager so they can come back to Setup anytime to install, inspect, or "
+            f"update packages, and send them over to Demo to meet Taffy for a tour."
+        ),
     ]
     return "\n".join(lines)
 

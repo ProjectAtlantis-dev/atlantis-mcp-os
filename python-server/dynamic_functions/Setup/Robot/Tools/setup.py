@@ -4,7 +4,11 @@ import asyncio
 import hashlib
 import logging
 import sys
+import time
 from pathlib import Path
+
+import atlantis
+from mcp.shared.exceptions import McpError
 
 from dynamic_functions.Home.modal import ModalDismissed, ModalGoBack, modal_confirm
 from dynamic_functions.Setup.main import record_dialog_check
@@ -88,7 +92,33 @@ async def install_package(folder: str):
         await _install_requirements(requirements)
         deps_note = " and installed requirements.txt"
 
+    await _wait_for_package_sync(folder_name)
+
     return f"Installed {folder_name} ({rev}) from {repo} into {target}{deps_note}."
+
+
+async def _wait_for_package_sync(folder_name: str, timeout_s: float = 20.0) -> None:
+    """Wait for the file watcher and cloud MCP tool catalog to register a newly cloned package."""
+    if not has_setup_robot(folder_name):
+        await asyncio.sleep(2.0)
+        return
+    probe_cmd = f"@${folder_name}/Robot/is_done"
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            await atlantis.client_command(probe_cmd)
+            logger.info("Package %r synced with cloud MCP catalog (%s ready).", folder_name, probe_cmd)
+            return
+        except McpError as exc:
+            if "No matching or running tool" in str(exc):
+                await asyncio.sleep(1.0)
+                continue
+            raise
+    logger.warning(
+        "Timed out after %.1fs waiting for %s to register in cloud MCP catalog; continuing.",
+        timeout_s,
+        probe_cmd,
+    )
 
 
 def _file_sha256(path: Path) -> str | None:

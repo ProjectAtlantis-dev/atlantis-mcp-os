@@ -195,6 +195,9 @@ class SetupOnboardingTests(unittest.TestCase):
 
         self.assertIn("1. [done] Media", status)
         self.assertIn("All setup steps are done.", status)
+        self.assertIn("package manager", status)
+        self.assertIn("Demo", status)
+        self.assertIn("Taffy", status)
         self.assertNotIn("start_subjob", status)
         self.assertNotIn("[NEXT]", status)
 
